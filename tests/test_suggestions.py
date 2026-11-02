@@ -20,9 +20,10 @@ def test_suggestions_short_query() -> None:
     assert svc.fetch_sync("a") == []
 
 
-@pytest.mark.asyncio
-async def test_suggestions_async_short_query() -> None:
+def test_suggestions_async_short_query() -> None:
+    import asyncio
+
     svc = SuggestionService()
-    res = await svc.get_suggestions("x")
+    res = asyncio.run(svc.get_suggestions("x"))
     assert res == []
 

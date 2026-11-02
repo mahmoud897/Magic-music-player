@@ -36,8 +36,16 @@ class ThumbnailService:
             self._pil_ok = True
         except ImportError:
             self._pil_ok = False
+        self._max_memory: int = 128
         self._memory: dict[str, object] = {}
         self._inflight: set[str] = set()
+
+    def _remember_pil(self, key: str, image: object) -> None:
+        self._memory[key] = image
+        max_mem = getattr(self, "_max_memory", 128)
+        while len(self._memory) > max_mem:
+            oldest = next(iter(self._memory))
+            del self._memory[oldest]
 
     def cache_key(self, track: Track) -> str:
         digest = hashlib.sha1(f"{track.source}:{track.id}".encode("utf-8")).hexdigest()[:20]
@@ -63,7 +71,7 @@ class ThumbnailService:
                 try:
                     from PIL import Image
 
-                    self._memory[key] = Image.open(path)
+                    self._remember_pil(key, Image.open(path))
                 except Exception:
                     pass
             return path
@@ -78,7 +86,7 @@ class ThumbnailService:
             image = image.crop(cover_resize_box(image.width, image.height, min(image.size)))
             image = image.resize((THUMB_CACHE_SIZE, THUMB_CACHE_SIZE))
             image.save(path, "PNG")
-            self._memory[key] = image
+            self._remember_pil(key, image)
             return path
         except Exception:
             return None

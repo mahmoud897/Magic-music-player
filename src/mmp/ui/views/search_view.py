@@ -181,7 +181,9 @@ class SearchView:
         self._suggest_after_id: str | None = None
 
     def _render_recent_searches(self) -> None:
-        queries = self.app.recent_searches[:5]
+        if not hasattr(self, "recent_frame"):
+            return
+        queries = getattr(self.app, "recent_searches", [])[:5]
         if not queries:
             self.recent_frame.grid_remove()
             return
@@ -209,20 +211,31 @@ class SearchView:
         self.app._start_search()
 
     def _on_clear_search(self) -> None:
-        if self._suggest_after_id is not None:
+        if getattr(self.app, "search_future", None) and not self.app.search_future.done():
+            self.app.search_future.cancel()
+        if hasattr(self.app, "_cancel_pending_search_partial"):
+            self.app._cancel_pending_search_partial()
+        if hasattr(self, "reset_provider_status"):
+            self.reset_provider_status()
+        if hasattr(self, "search_button"):
+            self.search_button.configure(state="normal", text="Search")
+
+        if getattr(self, "_suggest_after_id", None) is not None:
             try:
                 self.app.after_cancel(self._suggest_after_id)
             except Exception:
                 pass
             self._suggest_after_id = None
-        self.suggestions_frame.grid_remove()
+        if hasattr(self, "suggestions_frame"):
+            self.suggestions_frame.grid_remove()
         self.search_controller.clear()
         self.search_entry.focus_set()
-        self._render_recent_searches()
+        if hasattr(self, "_render_recent_searches"):
+            self._render_recent_searches()
 
     def _on_search_text_changed(self, text: str) -> None:
         clean = text.strip()
-        if self._suggest_after_id is not None:
+        if getattr(self, "_suggest_after_id", None) is not None:
             try:
                 self.app.after_cancel(self._suggest_after_id)
             except Exception:
@@ -230,8 +243,10 @@ class SearchView:
             self._suggest_after_id = None
 
         if len(clean) < 2 or not getattr(self.app.config_model, "search_suggestions", True):
-            self.suggestions_frame.grid_remove()
-            self._render_recent_searches()
+            if hasattr(self, "suggestions_frame"):
+                self.suggestions_frame.grid_remove()
+            if hasattr(self, "_render_recent_searches"):
+                self._render_recent_searches()
             return
 
         self._suggest_after_id = self.app.after(220, lambda q=clean: self._request_suggestions(q))
@@ -302,10 +317,11 @@ class SearchView:
             self.set_provider_status(provider, "searching")
 
     def _cancel_pending_chunk(self) -> None:
-        self._chunk_gen += 1
-        if self._pending_chunk_after_id is not None:
+        self._chunk_gen = getattr(self, "_chunk_gen", 0) + 1
+        after_id = getattr(self, "_pending_chunk_after_id", None)
+        if after_id is not None:
             try:
-                self.app.after_cancel(self._pending_chunk_after_id)
+                self.app.after_cancel(after_id)
             except Exception:
                 pass
             self._pending_chunk_after_id = None
@@ -327,15 +343,33 @@ class SearchView:
             self._empty_state("Search for a track to begin.\nResults appear here.")
             return
         self._clear_empty()
-        target_keys: set[str] = set()
+        target_keys = [track.webpage_url or track.id for track in tracks]
+        target_keys_set = set(target_keys)
+
+        retained: dict[str, ctk.CTkFrame] = {}
+        pool: list[ctk.CTkFrame] = []
+        for key, row in self._rows.items():
+            if key in target_keys_set and key not in retained:
+                retained[key] = row
+            else:
+                pool.append(row)
+
+        new_rows: dict[str, ctk.CTkFrame] = {}
         for track in tracks:
-            target_keys.add(track.webpage_url or track.id)
-        for key in tuple(self._rows):
-            if key not in target_keys:
-                self._rows.pop(key).destroy()
+            key = track.webpage_url or track.id
+            if key in retained and key not in new_rows:
+                new_rows[key] = retained[key]
+        for track in tracks:
+            key = track.webpage_url or track.id
+            if key not in new_rows and pool:
+                new_rows[key] = pool.pop()
+        while pool:
+            pool.pop().destroy()
+
+        self._rows = new_rows
 
         gen = self._chunk_gen
-        chunk_size = 5
+        chunk_size = 20
 
         def render_slice(start_idx: int) -> None:
             if gen != self._chunk_gen:
@@ -355,7 +389,10 @@ class SearchView:
                         hooks_by_context["search"].append(entry)
 
             if end_idx < len(tracks):
-                self._pending_chunk_after_id = self.app.after(10, lambda: render_slice(end_idx))
+                if hasattr(self.app, "after"):
+                    self._pending_chunk_after_id = self.app.after(10, lambda: render_slice(end_idx))
+                else:
+                    render_slice(end_idx)
             else:
                 self._pending_chunk_after_id = None
 

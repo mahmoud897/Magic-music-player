@@ -1,6 +1,6 @@
 [project]
 name = "magic-music-player-mmp"
-version = "0.1.0"
+version = "0.3.0"
 description = "Ultra-lightweight desktop music search, streaming, and download app."
 requires-python = ">=3.10"
 dependencies = [

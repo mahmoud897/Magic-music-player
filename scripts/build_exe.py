@@ -82,24 +82,31 @@ def bundle_tools_and_assets():
     # Create empty downloads folder
     (PACKAGE_DIR / "downloads").mkdir(parents=True, exist_ok=True)
 
-    # Create README for friends
+    # Create README for users
     readme_content = """=================================================
-  Magic Music Player (MMP)
+  Magic Music Player (MMP) v0.3.0
 =================================================
 
 Thank you for trying Magic Music Player!
 
 HOW TO RUN:
 1. Double-click "Magic Music Player.exe" to launch.
-2. No Python, no ffmpeg, and no additional software is required.
+2. No Python, no FFmpeg, and no additional software is required.
 
-FEATURES:
-- Fast search across YouTube, YouTube Music, and SoundCloud.
-- High quality ad-free audio streaming.
-- Built-in equalizer and presets.
-- Arabic search & display support.
-- One-click track downloader (saved in the 'downloads' folder).
-- Lightweight & minimal resource usage.
+NEW IN THIS RELEASE (v0.3.0):
+- Instant Search Suggestions: Real-time query autocomplete pills as you type.
+- Snappy Search Results: Chunked rendering and smart row recycling for fluid scrolling.
+- Cache & Storage Management: Configurable storage limits, auto-cleanup, and manual cache clearing in Settings.
+- Enhanced Lyrics Support: Synced timestamps, active line highlighting, and smooth auto-scrolling.
+- UI & Stability Polish: Faster track loading, responsive theme switching, and bug fixes.
+
+CORE FEATURES:
+- Multi-Engine Search across YouTube, YouTube Music, and SoundCloud.
+- High-fidelity, ad-free audio streaming.
+- Built-in 10-Band Equalizer with custom presets.
+- Full Arabic search and display support with RTL text shaping.
+- One-click track downloader with metadata and album art.
+- Ultra-lightweight and minimal resource footprint.
 
 Enjoy listening!
 """
@@ -117,6 +124,11 @@ def create_zip_archive():
 
     size_mb = zip_path.stat().st_size / (1024 * 1024)
     print(f"Package created successfully: {zip_path} ({size_mb:.2f} MB)")
+
+    # Also provide a versioned zip for convenience
+    versioned_zip = DIST_DIR / "Magic-Music-Player-v0.3.0-Windows-x64.zip"
+    shutil.copy2(zip_path, versioned_zip)
+    print(f"Created versioned copy: {versioned_zip}")
 
 
 def main():

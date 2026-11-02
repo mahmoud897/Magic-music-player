@@ -23,10 +23,9 @@ class SettingsDialog:
     def show(cls, app: MagicMusicPlayerApp) -> None:
         dialog = ctk.CTkToplevel(app)
         dialog.title("Settings")
-        dialog.geometry("620x640")
+        dialog.geometry("640x700")
         dialog.transient(app)
         dialog.grab_set()
-        dialog.grid_columnconfigure(1, weight=1)
         dialog.configure(fg_color=app.palette.surface)
 
         themed_elements: list[tuple[object, dict[str, str]]] = []
@@ -55,24 +54,35 @@ class SettingsDialog:
                     except Exception:
                         pass
 
+        # Scrollable container for all settings sections
+        body = ctk.CTkScrollableFrame(dialog, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=8, pady=(8, 0))
+        body.grid_columnconfigure(1, weight=1)
+
+        # Variables
         appearance_var = tk.StringVar(value=app.appearance.capitalize())
         accent_var = tk.StringVar(value=app.accent_name)
         download_dir_var = tk.StringVar(value=str(app.config_model.download_dir))
         format_var = tk.StringVar(value=app.config_model.audio_format)
         quality_var = tk.StringVar(value=str(app.config_model.audio_quality_kbps))
+        norm_var = tk.BooleanVar(value=bool(getattr(app.config_model, "volume_normalization", False)))
+        stream_cache_var = tk.BooleanVar(value=bool(getattr(app.config_model, "enable_stream_cache", True)))
+        quick_play_var = tk.BooleanVar(value=bool(getattr(app.config_model, "quick_play_on_enter", False)))
+        suggestions_var = tk.BooleanVar(value=bool(getattr(app.config_model, "search_suggestions", True)))
+        karaoke_var = tk.BooleanVar(value=bool(getattr(app.config_model, "auto_karaoke_scroll", True)))
 
         section_font = ctk.CTkFont(size=14, weight="bold")
 
-        # Appearance section
+        # ---------------- 1. Appearance section ----------------
         lbl_app = register_themed(
-            ctk.CTkLabel(dialog, text="Appearance", anchor="w", font=section_font, text_color=app.palette.text),
+            ctk.CTkLabel(body, text="Appearance", anchor="w", font=section_font, text_color=app.palette.text),
             text_color="text",
         )
-        lbl_app.grid(row=0, column=0, padx=18, pady=(20, 4), sticky="w")
+        lbl_app.grid(row=0, column=0, padx=18, pady=(16, 4), sticky="w")
 
         appearance_menu = register_themed(
             ctk.CTkOptionMenu(
-                dialog,
+                body,
                 values=["Dark", "Light"],
                 variable=appearance_var,
                 fg_color=app.palette.idle,
@@ -88,14 +98,14 @@ class SettingsDialog:
         appearance_menu.grid(row=1, column=1, padx=(0, 18), pady=4, sticky="w")
 
         lbl_acc = register_themed(
-            ctk.CTkLabel(dialog, text="Accent color", anchor="w", text_color=app.palette.text),
+            ctk.CTkLabel(body, text="Accent color", anchor="w", text_color=app.palette.text),
             text_color="text",
         )
         lbl_acc.grid(row=2, column=0, padx=18, pady=4, sticky="w")
 
         accent_menu = register_themed(
             ctk.CTkOptionMenu(
-                dialog,
+                body,
                 values=list(accent_names()),
                 variable=accent_var,
                 fg_color=app.palette.idle,
@@ -121,21 +131,21 @@ class SettingsDialog:
         appearance_menu.configure(command=preview_theme)
         accent_menu.configure(command=preview_theme)
 
-        # Downloads section
+        # ---------------- 2. Downloads section ----------------
         lbl_dl = register_themed(
-            ctk.CTkLabel(dialog, text="Downloads", anchor="w", font=section_font, text_color=app.palette.text),
+            ctk.CTkLabel(body, text="Downloads", anchor="w", font=section_font, text_color=app.palette.text),
             text_color="text",
         )
         lbl_dl.grid(row=4, column=0, padx=18, pady=(16, 4), sticky="w")
 
         lbl_folder = register_themed(
-            ctk.CTkLabel(dialog, text="Folder", anchor="w", text_color=app.palette.text),
+            ctk.CTkLabel(body, text="Folder", anchor="w", text_color=app.palette.text),
             text_color="text",
         )
         lbl_folder.grid(row=5, column=0, padx=18, pady=4, sticky="w")
         entry_dl = register_themed(
             ctk.CTkEntry(
-                dialog,
+                body,
                 textvariable=download_dir_var,
                 fg_color=app.palette.surface_alt,
                 text_color=app.palette.text,
@@ -154,7 +164,7 @@ class SettingsDialog:
 
         browse_button = register_themed(
             ctk.CTkButton(
-                dialog,
+                body,
                 text="Browse",
                 width=90,
                 command=pick_dir,
@@ -169,14 +179,14 @@ class SettingsDialog:
         browse_button.grid(row=5, column=2, padx=(0, 18), pady=4)
 
         lbl_fmt = register_themed(
-            ctk.CTkLabel(dialog, text="Format", anchor="w", text_color=app.palette.text),
+            ctk.CTkLabel(body, text="Format", anchor="w", text_color=app.palette.text),
             text_color="text",
         )
         lbl_fmt.grid(row=6, column=0, padx=18, pady=4, sticky="w")
 
         menu_fmt = register_themed(
             ctk.CTkOptionMenu(
-                dialog,
+                body,
                 values=["mp3", "m4a"],
                 variable=format_var,
                 fg_color=app.palette.idle,
@@ -192,14 +202,14 @@ class SettingsDialog:
         menu_fmt.grid(row=6, column=1, padx=(0, 18), pady=4, sticky="w")
 
         lbl_bit = register_themed(
-            ctk.CTkLabel(dialog, text="Bitrate", anchor="w", text_color=app.palette.text),
+            ctk.CTkLabel(body, text="Bitrate", anchor="w", text_color=app.palette.text),
             text_color="text",
         )
         lbl_bit.grid(row=7, column=0, padx=18, pady=4, sticky="w")
 
         menu_bit = register_themed(
             ctk.CTkOptionMenu(
-                dialog,
+                body,
                 values=["128", "192", "256"],
                 variable=quality_var,
                 fg_color=app.palette.idle,
@@ -214,17 +224,130 @@ class SettingsDialog:
         )
         menu_bit.grid(row=7, column=1, padx=(0, 18), pady=4, sticky="w")
 
-        # Audio Normalization
-        lbl_norm = register_themed(
-            ctk.CTkLabel(dialog, text="Normalization", anchor="w", text_color=app.palette.text),
+        # ---------------- 3. Playback & Behavior section ----------------
+        lbl_behavior = register_themed(
+            ctk.CTkLabel(body, text="Playback & Behavior", anchor="w", font=section_font, text_color=app.palette.text),
             text_color="text",
         )
-        lbl_norm.grid(row=8, column=0, padx=18, pady=4, sticky="w")
+        lbl_behavior.grid(row=8, column=0, padx=18, pady=(16, 4), sticky="w")
 
-        norm_var = tk.BooleanVar(value=bool(getattr(app.config_model, "volume_normalization", False)))
+        cache_switch = register_themed(
+            ctk.CTkSwitch(
+                body,
+                text="Cache streamed tracks (for instant replay & offline)",
+                variable=stream_cache_var,
+                progress_color=app.palette.accent,
+                button_color=app.palette.accent,
+                button_hover_color=app.palette.accent_hover,
+                text_color=app.palette.text,
+            ),
+            progress_color="accent",
+            button_color="accent",
+            button_hover_color="accent_hover",
+            text_color="text",
+        )
+        cache_switch.grid(row=9, column=0, columnspan=2, padx=18, pady=4, sticky="w")
+
+        cache_action_frame = ctk.CTkFrame(body, fg_color="transparent")
+        cache_action_frame.grid(row=10, column=0, columnspan=2, padx=18, pady=(2, 6), sticky="w")
+
+        cache_size_mb = app.cache_manager.get_cache_size_mb()
+        lbl_cache_size = register_themed(
+            ctk.CTkLabel(
+                cache_action_frame,
+                text=f"Cache storage: {cache_size_mb:.1f} MB",
+                font=ctk.CTkFont(size=12),
+                text_color=app.palette.muted,
+            ),
+            text_color="muted",
+        )
+        lbl_cache_size.pack(side="left", padx=(0, 12))
+
+        def on_clear_cache() -> None:
+            app.cache_manager.clear_cache()
+            lbl_cache_size.configure(text="Cache storage: 0.0 MB")
+            app.toast("Cache cleared.")
+
+        btn_clear_cache = register_themed(
+            ctk.CTkButton(
+                cache_action_frame,
+                text="Clear Cache",
+                width=86,
+                height=26,
+                corner_radius=13,
+                font=ctk.CTkFont(size=11),
+                fg_color=app.palette.idle,
+                hover_color=app.palette.idle_hover,
+                text_color=app.palette.text,
+                command=on_clear_cache,
+            ),
+            fg_color="idle",
+            hover_color="idle_hover",
+            text_color="text",
+        )
+        btn_clear_cache.pack(side="left")
+
+        quick_play_switch = register_themed(
+            ctk.CTkSwitch(
+                body,
+                text="Quick-play first result on search Enter",
+                variable=quick_play_var,
+                progress_color=app.palette.accent,
+                button_color=app.palette.accent,
+                button_hover_color=app.palette.accent_hover,
+                text_color=app.palette.text,
+            ),
+            progress_color="accent",
+            button_color="accent",
+            button_hover_color="accent_hover",
+            text_color="text",
+        )
+        quick_play_switch.grid(row=11, column=0, columnspan=2, padx=18, pady=4, sticky="w")
+
+        suggestions_switch = register_themed(
+            ctk.CTkSwitch(
+                body,
+                text="Show search suggestions while typing",
+                variable=suggestions_var,
+                progress_color=app.palette.accent,
+                button_color=app.palette.accent,
+                button_hover_color=app.palette.accent_hover,
+                text_color=app.palette.text,
+            ),
+            progress_color="accent",
+            button_color="accent",
+            button_hover_color="accent_hover",
+            text_color="text",
+        )
+        suggestions_switch.grid(row=12, column=0, columnspan=2, padx=18, pady=4, sticky="w")
+
+        karaoke_switch = register_themed(
+            ctk.CTkSwitch(
+                body,
+                text="Auto-scroll & center karaoke lyrics",
+                variable=karaoke_var,
+                progress_color=app.palette.accent,
+                button_color=app.palette.accent,
+                button_hover_color=app.palette.accent_hover,
+                text_color=app.palette.text,
+            ),
+            progress_color="accent",
+            button_color="accent",
+            button_hover_color="accent_hover",
+            text_color="text",
+        )
+        karaoke_switch.grid(row=13, column=0, columnspan=2, padx=18, pady=4, sticky="w")
+
+        # Audio Normalization
+        lbl_norm = register_themed(
+            ctk.CTkLabel(body, text="Volume Normalization", anchor="w", text_color=app.palette.text),
+            text_color="text",
+        )
+        lbl_norm.grid(row=14, column=0, padx=18, pady=4, sticky="w")
+
         norm_switch = register_themed(
             ctk.CTkSwitch(
-                dialog,
+                body,
                 text="Auto volume (dynaudnorm)",
                 variable=norm_var,
                 progress_color=app.palette.accent,
@@ -237,22 +360,22 @@ class SettingsDialog:
             button_hover_color="accent_hover",
             text_color="text",
         )
-        norm_switch.grid(row=8, column=1, padx=(0, 18), pady=4, sticky="w")
+        norm_switch.grid(row=14, column=1, padx=(0, 18), pady=4, sticky="w")
 
-        # Equalizer section
+        # ---------------- 4. Equalizer section ----------------
         lbl_eq = register_themed(
-            ctk.CTkLabel(dialog, text="Equalizer", anchor="w", font=section_font, text_color=app.palette.text),
+            ctk.CTkLabel(body, text="Equalizer", anchor="w", font=section_font, text_color=app.palette.text),
             text_color="text",
         )
-        lbl_eq.grid(row=9, column=0, padx=18, pady=(16, 4), sticky="w")
+        lbl_eq.grid(row=15, column=0, padx=18, pady=(16, 4), sticky="w")
 
         eq_preset_var = tk.StringVar(value=app.library.get_setting("eq_preset", "Flat"))
         preset_values = [*EQ_PRESETS.keys(), "Custom"]
         if eq_preset_var.get() not in preset_values:
             eq_preset_var.set("Custom")
 
-        preset_row = ctk.CTkFrame(dialog, fg_color="transparent")
-        preset_row.grid(row=10, column=0, columnspan=3, sticky="ew", padx=18, pady=(0, 8))
+        preset_row = ctk.CTkFrame(body, fg_color="transparent")
+        preset_row.grid(row=16, column=0, columnspan=3, sticky="ew", padx=18, pady=(0, 8))
         lbl_preset = register_themed(
             ctk.CTkLabel(preset_row, text="Preset", anchor="w", text_color=app.palette.text),
             text_color="text",
@@ -294,8 +417,8 @@ class SettingsDialog:
         )
         preset_menu.pack(side="left", padx=(10, 0))
 
-        bands_frame = ctk.CTkFrame(dialog, fg_color="transparent")
-        bands_frame.grid(row=11, column=0, columnspan=3, sticky="ew", padx=18, pady=(0, 6))
+        bands_frame = ctk.CTkFrame(body, fg_color="transparent")
+        bands_frame.grid(row=17, column=0, columnspan=3, sticky="ew", padx=18, pady=(0, 16))
         for band_index, freq_label in enumerate(EQ_FREQ_LABELS):
             band = ctk.CTkFrame(bands_frame, fg_color="transparent")
             band.grid(row=0, column=band_index, padx=4, sticky="n")
@@ -325,11 +448,19 @@ class SettingsDialog:
             lbl_f.grid(row=1, column=0, pady=(4, 0))
             eq_sliders.append(slider)
 
+        # ---------------- Footer (Pinned Save / Cancel) ----------------
+        footer = ctk.CTkFrame(dialog, fg_color="transparent")
+        footer.pack(fill="x", padx=18, pady=(8, 14))
+
         def save_and_close() -> None:
             app.config_model.download_dir = Path(download_dir_var.get()).expanduser()
             app.config_model.audio_format = format_var.get()
             app.config_model.audio_quality_kbps = int(quality_var.get())
             app.config_model.volume_normalization = bool(norm_var.get())
+            app.config_model.enable_stream_cache = bool(stream_cache_var.get())
+            app.config_model.quick_play_on_enter = bool(quick_play_var.get())
+            app.config_model.search_suggestions = bool(suggestions_var.get())
+            app.config_model.auto_karaoke_scroll = bool(karaoke_var.get())
             app.config_model.save()
             app.config_model.ensure_download_dir()
             app.downloads_view.invalidate()
@@ -345,7 +476,7 @@ class SettingsDialog:
 
         save_button = register_themed(
             ctk.CTkButton(
-                dialog,
+                footer,
                 text="Save",
                 width=96,
                 height=36,
@@ -359,15 +490,16 @@ class SettingsDialog:
             fg_color="accent",
             hover_color="accent_hover",
         )
-        save_button.grid(row=11, column=2, padx=(0, 18), pady=(18, 18), sticky="e")
+        save_button.pack(side="right", padx=(8, 0))
 
         cancel_button = register_themed(
             ctk.CTkButton(
-                dialog,
+                footer,
                 text="Cancel",
                 width=96,
                 height=36,
                 corner_radius=18,
+                font=ctk.CTkFont(size=13),
                 fg_color=app.palette.idle,
                 hover_color=app.palette.idle_hover,
                 text_color=app.palette.text,
@@ -377,4 +509,4 @@ class SettingsDialog:
             hover_color="idle_hover",
             text_color="text",
         )
-        cancel_button.grid(row=11, column=1, padx=(0, 8), pady=(18, 18), sticky="e")
+        cancel_button.pack(side="right")

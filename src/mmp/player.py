@@ -104,8 +104,8 @@ class AudioPlayer:
             osc=False,
             input_default_bindings=False,
             input_vo_keyboard=False,
-            demuxer_max_bytes=32 * 1024 * 1024,
-            demuxer_readahead_secs=30,
+            demuxer_max_bytes=64 * 1024 * 1024,
+            demuxer_readahead_secs=45,
             force_seekable=True,
         )
         self._mpv.volume = 70
@@ -160,13 +160,25 @@ class AudioPlayer:
                 except Exception as exc:
                     logger.warning("Error in on_track_error callback: %s", exc)
 
-    def play(self, stream_url: str, http_headers: dict[str, str] | None = None) -> None:
+    def play(
+        self,
+        stream_url: str,
+        http_headers: dict[str, str] | None = None,
+        start_pos: float = 0.0,
+    ) -> None:
         headers = {key.lower(): value for key, value in (http_headers or {}).items()}
         self._mpv.user_agent = headers.get("user-agent") or FALLBACK_USER_AGENT
         self._mpv.referrer = headers.get("referer", "")
         cookie = headers.get("cookie")
         self._mpv.http_header_fields = f"Cookie: {cookie}" if cookie else ""
-        self._mpv.play(stream_url)
+        if start_pos > 0.0:
+            try:
+                self._mpv.loadfile(stream_url, "replace", start=f"{max(0.0, start_pos):.2f}")
+            except Exception as exc:
+                logger.warning("loadfile with start position failed (%s), using regular play", exc)
+                self._mpv.play(stream_url)
+        else:
+            self._mpv.play(stream_url)
         self._mpv.pause = False
 
     def toggle_pause(self) -> bool:
@@ -174,14 +186,20 @@ class AudioPlayer:
         return bool(self._mpv.pause)
 
     def stop(self) -> None:
-        self._mpv.stop()
+        try:
+            self._mpv.stop()
+        except Exception as exc:
+            logger.debug("mpv stop error: %s", exc)
 
     def seek_absolute(self, seconds: float) -> None:
         now = time.monotonic()
         if now - self._last_seek_at < 0.15:
             return
         self._last_seek_at = now
-        self._mpv.seek(max(0.0, seconds), reference="absolute")
+        try:
+            self._mpv.seek(max(0.0, seconds), reference="absolute")
+        except Exception as exc:
+            logger.debug("mpv seek_absolute ignored (%s)", exc)
 
     def set_volume(self, volume: int) -> None:
         self._mpv.volume = max(0, min(100, int(volume)))

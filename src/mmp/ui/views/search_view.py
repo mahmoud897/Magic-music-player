@@ -70,8 +70,9 @@ class SearchView:
         self.clear_search_button.grid(row=0, column=1, padx=(6, 0))
         self.app._themed(self.clear_search_button, hover_color="hover", text_color="muted")
 
-        self.search_controller = SearchEntryController(self.search_entry, self.search_var)
+        self.search_controller = SearchEntryController(self.search_entry, self.search_var, on_change=self._on_search_text_changed)
         self.search_entry.bind("<Return>", lambda _event: self.app._on_search_return())
+        self.search_entry.bind("<Shift-Return>", lambda _event: self.app._on_search_return(quick_play=True))
 
         self.search_button = ctk.CTkButton(
             top,
@@ -125,6 +126,35 @@ class SearchView:
         self.app._themed(self._clear_recent_button, hover_color="hover", text_color="muted")
         self._render_recent_searches()
 
+        self.suggestions_frame = ctk.CTkFrame(top, fg_color="transparent")
+        self.suggestions_frame.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        self.suggestions_frame.grid_remove()
+
+        self._suggest_label = ctk.CTkLabel(
+            self.suggestions_frame,
+            text="Suggestions",
+            font=ctk.CTkFont(size=11),
+            text_color=self.app.palette.muted,
+        )
+        self.app._themed(self._suggest_label, text_color="muted")
+        self._suggest_label.pack(side="left", padx=(2, 7))
+
+        self._suggest_buttons: list[ctk.CTkButton] = []
+        for _ in range(5):
+            button = ctk.CTkButton(
+                self.suggestions_frame,
+                text="",
+                width=80,
+                height=26,
+                corner_radius=13,
+                font=ctk.CTkFont(size=11),
+                fg_color=self.app.palette.surface_alt,
+                hover_color=self.app.palette.hover,
+                text_color=self.app.palette.text,
+            )
+            self.app._themed(button, fg_color="surface_alt", hover_color="hover", text_color="text")
+            self._suggest_buttons.append(button)
+
         self.provider_progress_frame = ctk.CTkFrame(top, fg_color="transparent")
         self.provider_progress_frame.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         self._provider_labels: dict[str, ctk.CTkLabel] = {}
@@ -146,6 +176,9 @@ class SearchView:
         self._rows: dict[str, ctk.CTkFrame] = {}
         self._empty_label: ctk.CTkLabel | None = None
         self._empty_message: str | None = None
+        self._chunk_gen: int = 0
+        self._pending_chunk_after_id: str | None = None
+        self._suggest_after_id: str | None = None
 
     def _render_recent_searches(self) -> None:
         queries = self.app.recent_searches[:5]
@@ -176,8 +209,72 @@ class SearchView:
         self.app._start_search()
 
     def _on_clear_search(self) -> None:
+        if self._suggest_after_id is not None:
+            try:
+                self.app.after_cancel(self._suggest_after_id)
+            except Exception:
+                pass
+            self._suggest_after_id = None
+        self.suggestions_frame.grid_remove()
         self.search_controller.clear()
         self.search_entry.focus_set()
+        self._render_recent_searches()
+
+    def _on_search_text_changed(self, text: str) -> None:
+        clean = text.strip()
+        if self._suggest_after_id is not None:
+            try:
+                self.app.after_cancel(self._suggest_after_id)
+            except Exception:
+                pass
+            self._suggest_after_id = None
+
+        if len(clean) < 2 or not getattr(self.app.config_model, "search_suggestions", True):
+            self.suggestions_frame.grid_remove()
+            self._render_recent_searches()
+            return
+
+        self._suggest_after_id = self.app.after(220, lambda q=clean: self._request_suggestions(q))
+
+    def _request_suggestions(self, query: str) -> None:
+        self._suggest_after_id = None
+        current_text = self.search_controller.text.strip()
+        if current_text != query or len(query) < 2:
+            return
+
+        self.app.worker.submit(
+            self.app.suggestion_service.get_suggestions(query, max_results=5),
+            lambda future, q=query: self.app.dispatch(lambda: self._apply_suggestions(q, future)),
+        )
+
+    def _apply_suggestions(self, query: str, future) -> None:
+        if self.search_controller.text.strip() != query:
+            return
+        try:
+            suggestions = future.result()
+        except Exception:
+            suggestions = []
+
+        if not suggestions:
+            self.suggestions_frame.grid_remove()
+            self._render_recent_searches()
+            return
+
+        self.recent_frame.grid_remove()
+        self.suggestions_frame.grid()
+
+        for idx, btn in enumerate(self._suggest_buttons):
+            if idx < len(suggestions):
+                sug = suggestions[idx]
+                label = sug if len(sug) <= 24 else sug[:21] + "…"
+                btn.configure(
+                    text=label,
+                    width=min(180, max(76, len(label) * 7 + 22)),
+                    command=lambda val=sug: self._use_recent_search(val),
+                )
+                btn.pack(side="left", padx=(0, 5))
+            else:
+                btn.pack_forget()
 
     def set_provider_status(self, provider: str, state: str, result_count: int = 0, duration: float | None = None) -> None:
         self._provider_status[provider] = (state, result_count, duration)
@@ -204,7 +301,17 @@ class SearchView:
         for provider in self._provider_labels:
             self.set_provider_status(provider, "searching")
 
+    def _cancel_pending_chunk(self) -> None:
+        self._chunk_gen += 1
+        if self._pending_chunk_after_id is not None:
+            try:
+                self.app.after_cancel(self._pending_chunk_after_id)
+            except Exception:
+                pass
+            self._pending_chunk_after_id = None
+
     def render_results(self, tracks: list[Track], message: str | None = None) -> None:
+        self._cancel_pending_chunk()
         hooks_by_context = getattr(self.app, "_row_repaint_hooks_by_context", None)
         if hooks_by_context is not None:
             hooks = hooks_by_context.setdefault("search", [])
@@ -227,17 +334,33 @@ class SearchView:
             if key not in target_keys:
                 self._rows.pop(key).destroy()
 
-        for row_index, track in enumerate(tracks):
-            key = track.webpage_url or track.id
-            row = self._rows.get(key)
-            if row is None:
-                row = TrackRow.create(self.app, self.results_frame, track, context="search", index=row_index)
-                self._rows[key] = row
+        gen = self._chunk_gen
+        chunk_size = 5
+
+        def render_slice(start_idx: int) -> None:
+            if gen != self._chunk_gen:
+                return
+            end_idx = min(start_idx + chunk_size, len(tracks))
+            for row_index in range(start_idx, end_idx):
+                track = tracks[row_index]
+                key = track.webpage_url or track.id
+                row = self._rows.get(key)
+                if row is None:
+                    row = TrackRow.create(self.app, self.results_frame, track, context="search", index=row_index)
+                    self._rows[key] = row
+                else:
+                    TrackRow.update(self.app, row, track, "search", row_index)
+                    entry = getattr(row, "_mmp_repaint_entry", None)
+                    if hooks_by_context is not None and entry is not None:
+                        hooks_by_context["search"].append(entry)
+
+            if end_idx < len(tracks):
+                self._pending_chunk_after_id = self.app.after(10, lambda: render_slice(end_idx))
             else:
-                TrackRow.update(self.app, row, track, "search", row_index)
-                entry = getattr(row, "_mmp_repaint_entry", None)
-                if hooks_by_context is not None and entry is not None:
-                    hooks_by_context["search"].append(entry)
+                self._pending_chunk_after_id = None
+
+        # Render first batch synchronously so top results paint immediately
+        render_slice(0)
 
     def _empty_state(self, message: str) -> None:
         if self._empty_label is not None and self._empty_message == message:
@@ -261,6 +384,7 @@ class SearchView:
         self._empty_message = None
 
     def _discard_rows(self) -> None:
+        self._cancel_pending_chunk()
         for row in self._rows.values():
             row.destroy()
         self._rows.clear()

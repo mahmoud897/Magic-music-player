@@ -35,6 +35,10 @@ class AppConfig:
     audio_format: str = "mp3"
     audio_quality_kbps: int = 192
     volume_normalization: bool = False
+    enable_stream_cache: bool = True
+    quick_play_on_enter: bool = False
+    search_suggestions: bool = True
+    auto_karaoke_scroll: bool = True
 
     @classmethod
     def load(cls) -> "AppConfig":
@@ -58,6 +62,10 @@ class AppConfig:
             audio_format=data.get("audio_format", "mp3"),
             audio_quality_kbps=int(data.get("audio_quality_kbps", 192)),
             volume_normalization=bool(data.get("volume_normalization", False)),
+            enable_stream_cache=bool(data.get("enable_stream_cache", True)),
+            quick_play_on_enter=bool(data.get("quick_play_on_enter", False)),
+            search_suggestions=bool(data.get("search_suggestions", True)),
+            auto_karaoke_scroll=bool(data.get("auto_karaoke_scroll", True)),
         )
 
     def save(self) -> None:
@@ -67,6 +75,10 @@ class AppConfig:
             "audio_format": self.audio_format,
             "audio_quality_kbps": self.audio_quality_kbps,
             "volume_normalization": self.volume_normalization,
+            "enable_stream_cache": self.enable_stream_cache,
+            "quick_play_on_enter": self.quick_play_on_enter,
+            "search_suggestions": self.search_suggestions,
+            "auto_karaoke_scroll": self.auto_karaoke_scroll,
         }
         get_config_file().write_text(json.dumps(payload, indent=2), encoding="utf-8")
 

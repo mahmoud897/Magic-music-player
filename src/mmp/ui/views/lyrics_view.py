@@ -184,6 +184,7 @@ class LyricsView:
                     old_btn.configure(
                         font=ctk.CTkFont(size=15),
                         text_color=self.app.palette.muted,
+                        fg_color="transparent",
                     )
             except Exception:
                 pass
@@ -195,14 +196,16 @@ class LyricsView:
             try:
                 if new_btn.winfo_exists():
                     new_btn.configure(
-                        font=ctk.CTkFont(size=18, weight="bold"),
+                        font=ctk.CTkFont(size=17, weight="bold"),
                         text_color=self.app.palette.accent,
+                        fg_color=self.app.palette.accent_subtle,
                     )
-                    # Scroll canvas to keep active line centered
-                    canvas = getattr(self.lyrics_frame, "_parent_canvas", None)
-                    if canvas is not None:
-                        total_lines = len(self.line_widgets)
-                        fraction = max(0.0, min(1.0, (new_active - 2) / max(1, total_lines)))
-                        canvas.yview_moveto(fraction)
+                    # Scroll canvas to keep active line centered if auto-scroll is enabled
+                    if getattr(self.app.config_model, "auto_karaoke_scroll", True):
+                        canvas = getattr(self.lyrics_frame, "_parent_canvas", None)
+                        if canvas is not None:
+                            total_lines = len(self.line_widgets)
+                            fraction = max(0.0, min(1.0, (new_active - 2) / max(1, total_lines)))
+                            canvas.yview_moveto(fraction)
             except Exception:
                 pass

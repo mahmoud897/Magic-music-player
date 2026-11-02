@@ -61,7 +61,30 @@ def test_audio_cache_clear(tmp_path: Path) -> None:
     f.write_bytes(b"X" * 6000)
     cache.put_file("trackA", f)
     assert cache.stats()["count"] == 1
+    assert cache.get_cache_size_mb() > 0.0
 
-    cache.clear()
+    cache.clear_cache()
     assert cache.stats()["count"] == 0
+    assert cache.get_cache_size_mb() == 0.0
     assert cache.get_cached_audio("trackA") is None
+
+
+def test_app_config_new_playback_settings(tmp_path: Path, monkeypatch) -> None:
+    from mmp.config import AppConfig
+    monkeypatch.setenv("MMP_CONFIG_DIR", str(tmp_path))
+
+    cfg = AppConfig(download_dir=tmp_path / "dl")
+    assert cfg.enable_stream_cache is True
+    assert cfg.quick_play_on_enter is False
+    assert cfg.search_suggestions is True
+    assert cfg.auto_karaoke_scroll is True
+
+    cfg.enable_stream_cache = False
+    cfg.quick_play_on_enter = True
+    cfg.save()
+
+    loaded = AppConfig.load()
+    assert loaded.enable_stream_cache is False
+    assert loaded.quick_play_on_enter is True
+    assert loaded.search_suggestions is True
+    assert loaded.auto_karaoke_scroll is True

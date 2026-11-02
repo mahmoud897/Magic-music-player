@@ -34,6 +34,7 @@ from .theme import (
     default_accent,
 )
 from .lyrics import LyricsService
+from .suggestions import SuggestionService
 from .thumbnails import ThumbnailService
 from .ui.components.player_bar import PlayerBarComponent
 from .ui.components.track_row import TrackRow
@@ -99,6 +100,7 @@ class MagicMusicPlayerApp(ctk.CTk):
         self.cache_manager = AudioCacheManager(get_app_dir() / "cache")
         self.worker = AsyncWorker()
         self.search_service = SearchService()
+        self.suggestion_service = SuggestionService()
         self.stream_extractor = StreamExtractor()
 
         self.player = AudioPlayer(
@@ -614,6 +616,9 @@ class MagicMusicPlayerApp(ctk.CTk):
                 cnt = sum(1 for t in cached if t.source == provider)
                 self.search_view.set_provider_status(provider, "done", cnt, 0.0)
             self.toast(f"Found {len(cached)} tracks (instant)")
+            if getattr(self, "_pending_quick_play", False) and cached:
+                self._pending_quick_play = False
+                self._play_track(cached[0])
         else:
             self._search_using_cache_generation = None
             self._search_results_pending = True
@@ -641,10 +646,16 @@ class MagicMusicPlayerApp(ctk.CTk):
             ),
         )
 
-    def _on_search_return(self) -> None:
+    def _on_search_return(self, quick_play: bool | None = None) -> None:
+        if quick_play is None:
+            quick_play = bool(getattr(self.config_model, "quick_play_on_enter", False))
+        self._pending_quick_play = quick_play
         current = self.search_view.search_controller.text.strip()
         if current and current == getattr(self, "_last_searched_query", None) and self.last_results:
             self.show_page("search")
+            if quick_play and self.last_results:
+                self._pending_quick_play = False
+                self._play_track(self.last_results[0])
             return
         self._start_search()
 
@@ -664,6 +675,9 @@ class MagicMusicPlayerApp(ctk.CTk):
                 self._search_results_dirty = False
             else:
                 self._search_results_dirty = True
+            if getattr(self, "_pending_quick_play", False) and tracks:
+                self._pending_quick_play = False
+                self._play_track(tracks[0])
         self.search_button.configure(state="normal", text="Updating…")
 
     def _queue_search_partial_results(self, tracks: list[Track], generation: int) -> None:
@@ -1098,12 +1112,10 @@ class MagicMusicPlayerApp(ctk.CTk):
 
     def _start_playing_stream(self, stream_url: str, headers: dict[str, str], track: Track) -> None:
         self.current_stream_url = stream_url
-        self.player.play(stream_url, headers)
         restore_pos = getattr(self, "_pending_restore_position", None)
-        if restore_pos is not None:
-            self._pending_restore_position = None
-            if restore_pos > 0:
-                self.after(200, lambda p=restore_pos: self.player.seek_absolute(p))
+        self._pending_restore_position = None
+        start_pos = restore_pos if (restore_pos is not None and restore_pos > 0) else 0.0
+        self.player.play(stream_url, headers, start_pos=start_pos)
         self.play_button.configure(state="normal", text=self._glyph_or("pause"))
         self.player_bar.set_track_info(track)
         try:
@@ -1117,6 +1129,8 @@ class MagicMusicPlayerApp(ctk.CTk):
         elif self.active_page == "lyrics":
             self.lyrics_view.render(force=True)
         self.prefetch_manager.check_prefetch()
+        if getattr(self.config_model, "enable_stream_cache", True) and stream_url.startswith(("http://", "https://")):
+            self.cache_manager.cache_stream_in_background(track.id, stream_url, headers)
 
     def _apply_stream(self, future: Future, generation: int) -> None:
         if generation != self.play_generation:

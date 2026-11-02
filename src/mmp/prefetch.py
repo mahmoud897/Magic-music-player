@@ -52,19 +52,22 @@ class PrefetchManager:
             return
 
         url = next_track.webpage_url
+        track_id = next_track.id
         self._pending_urls.add(url)
         logger.debug("Prefetching stream for upcoming track: %s (%s)", next_track.title, url)
 
         self.worker.submit(
             self.stream_extractor.get_audio_stream(url),
-            lambda future, target_url=url: self._on_prefetch_done(target_url, future),
+            lambda future, target_url=url, tid=track_id: self._on_prefetch_done(target_url, tid, future),
         )
 
-    def _on_prefetch_done(self, url: str, future: Future) -> None:
+    def _on_prefetch_done(self, url: str, track_id: str, future: Future) -> None:
         self._pending_urls.discard(url)
         try:
             stream = future.result()
             logger.debug("Successfully prefetched audio stream for %s (valid for %s)", url, stream.expires_at)
+            if self.cache_manager is not None and stream and stream.url:
+                self.cache_manager.cache_stream_in_background(track_id, stream.url, stream.headers)
         except Exception as exc:
             logger.debug("Prefetch background extraction failed for %s: %s", url, exc)
 

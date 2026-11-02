@@ -203,6 +203,15 @@ class TrackRow:
                 menu.post(event.x_root, event.y_root)
             return menu
 
+        def on_more_click(btn: ctk.CTkButton) -> None:
+            m = on_context_menu(None)
+            try:
+                x = btn.winfo_rootx()
+                y = btn.winfo_rooty() + btn.winfo_height() + 2
+                m.post(x, y)
+            except Exception:
+                pass
+
         row.bind("<Enter>", on_hover_enter)
         row.bind("<Leave>", on_hover_leave)
         row.bind("<Button-1>", on_play)
@@ -281,24 +290,31 @@ class TrackRow:
             heart.pack(side="left", padx=2)
             state["action_buttons"].append(heart)
 
-            queue_button = TrackRow._icon_button(
-                app, actions, "add", app.palette.muted, lambda: app._enqueue_row(state["track"])
+            more_btn = TrackRow._icon_button(
+                app, actions, "more", app.palette.muted, lambda: on_more_click(more_btn)
             )
-            queue_button.pack(side="left", padx=2)
-            state["action_buttons"].append(queue_button)
-
-            download_button = TrackRow._icon_button(
-                app, actions, "download", app.palette.muted, lambda: app._download_track(state["track"])
-            )
-            download_button.pack(side="left", padx=2)
-            state["action_buttons"].append(download_button)
+            more_btn.pack(side="left", padx=2)
+            state["action_buttons"].append(more_btn)
 
         elif context == "queue":
+            more_btn = TrackRow._icon_button(
+                app, actions, "more", app.palette.muted, lambda: on_more_click(more_btn)
+            )
+            more_btn.pack(side="left", padx=2)
+            state["action_buttons"].append(more_btn)
+
             remove_button = TrackRow._icon_button(
                 app, actions, "close", app.palette.muted, lambda: app._remove_queue_item(state["index"])
             )
             remove_button.pack(side="left", padx=2)
             state["action_buttons"].append(remove_button)
+
+        elif context == "downloads":
+            more_btn = TrackRow._icon_button(
+                app, actions, "more", app.palette.muted, lambda: on_more_click(more_btn)
+            )
+            more_btn.pack(side="left", padx=2)
+            state["action_buttons"].append(more_btn)
 
         hooks_by_context = getattr(app, "_row_repaint_hooks_by_context", None)
         state["palette_text"] = app.palette.text

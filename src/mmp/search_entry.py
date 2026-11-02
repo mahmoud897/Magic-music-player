@@ -33,9 +33,10 @@ class SearchEntryController:
     quirks can never corrupt the text.
     """
 
-    def __init__(self, entry: object, var: tk.StringVar) -> None:
+    def __init__(self, entry: object, var: tk.StringVar, on_change: Callable[[str], None] | None = None) -> None:
         self._entry = entry
         self._var = var
+        self._on_change = on_change
         self._logical = ""
         self._caret = 0
         self._undo: list[tuple[str, int]] = []
@@ -308,6 +309,11 @@ class SearchEntryController:
         except Exception:
             pass
         self._park()
+        if getattr(self, "_on_change", None) is not None:
+            try:
+                self._on_change(self._logical)
+            except Exception:
+                pass
 
     def _park(self) -> None:
         limit = max(len(display_text(self._logical)), len(self._var.get()))

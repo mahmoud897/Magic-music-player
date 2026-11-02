@@ -116,6 +116,7 @@ GLYPHS = {
     "moon": "\uE708",
     "radio": "\uE7F6",
     "timer": "\uE916",
+    "more": "\uE712",
 }
 
 _ASCII_FALLBACKS = {
@@ -143,6 +144,7 @@ _ASCII_FALLBACKS = {
     "moon": "\u263D",
     "radio": "\u221E",
     "timer": "\u23F2",
+    "more": "\u22EF",
 }
 
 _FONT_CANDIDATES = ("Segoe Fluent Icons", "Segoe MDL2 Assets")

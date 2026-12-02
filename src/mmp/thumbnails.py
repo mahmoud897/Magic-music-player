@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import importlib.util
+import io
+import sys
+import threading
 import urllib.request
 from pathlib import Path
 from typing import Callable
@@ -30,22 +34,22 @@ class ThumbnailService:
     def __init__(self, cache_dir: Path) -> None:
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            from PIL import Image  # noqa: F401
-
-            self._pil_ok = True
-        except ImportError:
-            self._pil_ok = False
-        self._max_memory: int = 128
+        self._pil_ok = (
+            "PIL.Image" in sys.modules
+            or importlib.util.find_spec("PIL.Image") is not None
+        )
+        self._max_memory: int = 64
         self._memory: dict[str, object] = {}
         self._inflight: set[str] = set()
+        self._lock = threading.Lock()
 
     def _remember_pil(self, key: str, image: object) -> None:
-        self._memory[key] = image
-        max_mem = getattr(self, "_max_memory", 128)
-        while len(self._memory) > max_mem:
-            oldest = next(iter(self._memory))
-            del self._memory[oldest]
+        with self._lock:
+            self._memory[key] = image
+            max_mem = getattr(self, "_max_memory", 64)
+            while len(self._memory) > max_mem:
+                oldest = next(iter(self._memory))
+                del self._memory[oldest]
 
     def cache_key(self, track: Track) -> str:
         digest = hashlib.sha1(f"{track.source}:{track.id}".encode("utf-8")).hexdigest()[:20]
@@ -58,7 +62,8 @@ class ThumbnailService:
         return path if path.exists() else None
 
     def get_cached_pil(self, key: str) -> object | None:
-        return self._memory.get(key)
+        with self._lock:
+            return self._memory.get(key)
 
     def load_sync(self, track: Track) -> Path | None:
         """Blocking fetch+decode+cache. Returns the cached PNG path or None."""
@@ -67,11 +72,13 @@ class ThumbnailService:
         key = self.cache_key(track)
         path = self.cache_dir / f"{key}.png"
         if path.exists():
-            if key not in self._memory:
+            if self.get_cached_pil(key) is None:
                 try:
                     from PIL import Image
 
-                    self._remember_pil(key, Image.open(path))
+                    with Image.open(path) as opened:
+                        opened.load()
+                        self._remember_pil(key, opened.copy())
                 except Exception:
                     pass
             return path
@@ -81,8 +88,8 @@ class ThumbnailService:
             request = urllib.request.Request(track.thumbnail_url, headers={"User-Agent": "Mozilla/5.0"})
             with urllib.request.urlopen(request, timeout=5) as response:
                 payload = response.read(512_000)
-            image = Image.open(__import__("io").BytesIO(payload))
-            image = image.convert("RGB")
+            with Image.open(io.BytesIO(payload)) as raw_image:
+                image = raw_image.convert("RGB")
             image = image.crop(cover_resize_box(image.width, image.height, min(image.size)))
             image = image.resize((THUMB_CACHE_SIZE, THUMB_CACHE_SIZE))
             image.save(path, "PNG")
@@ -102,9 +109,10 @@ class ThumbnailService:
             on_ready(self.cache_key(track), None)
             return
         key = self.cache_key(track)
-        if key in self._inflight:
-            return
-        self._inflight.add(key)
+        with self._lock:
+            if key in self._inflight:
+                return
+            self._inflight.add(key)
 
         async def job():
             loop = asyncio.get_running_loop()
@@ -112,7 +120,8 @@ class ThumbnailService:
             return key, result
 
         def done(future) -> None:
-            self._inflight.discard(key)
+            with self._lock:
+                self._inflight.discard(key)
             try:
                 resolved_key, path = future.result()
             except Exception:

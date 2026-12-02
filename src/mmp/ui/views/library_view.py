@@ -26,7 +26,12 @@ class LibraryView:
 
         head = ctk.CTkFrame(self.parent, fg_color="transparent")
         head.grid(row=0, column=0, sticky="ew", padx=22, pady=(18, 6))
-        title_label = ctk.CTkLabel(head, text="Your Library", font=ctk.CTkFont(size=20, weight="bold"))
+        title_label = ctk.CTkLabel(
+            head,
+            text="Your Library",
+            font=self.app._font(20, weight="bold"),
+            text_color=self.app.palette.text,
+        )
         title_label.pack(side="left")
         self.app._themed(title_label, text_color="text")
 
@@ -70,7 +75,12 @@ class LibraryView:
         self.filter_entry.pack(side="right", padx=(0, 12))
         self.filter_entry.bind("<KeyRelease>", lambda _e: self.render())
 
-        self.library_status_label = ctk.CTkLabel(head, text="", font=ctk.CTkFont(size=11))
+        self.library_status_label = ctk.CTkLabel(
+            head,
+            text="",
+            font=self.app._font(11),
+            text_color=self.app.palette.muted,
+        )
         self.app._themed(self.library_status_label, text_color="muted")
         self.library_status_label.pack(side="right", padx=(0, 10))
 

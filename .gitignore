@@ -24,6 +24,7 @@ $basetemp/
 
 # Bundled local binaries (ffmpeg, mpv, and python runtime exceed GitHub 100MB file limit)
 tools/
+graphify-out/
 
 # IDE / Editor settings
 .vscode/

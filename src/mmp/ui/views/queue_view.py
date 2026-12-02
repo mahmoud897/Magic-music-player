@@ -4,8 +4,8 @@ from typing import TYPE_CHECKING
 
 import customtkinter as ctk
 
+from ...formatting import format_time
 from .list_renderer import RenderedTrack, TrackListRenderer
-from ..components.player_bar import format_time
 
 if TYPE_CHECKING:
     from ...app import MagicMusicPlayerApp
@@ -28,11 +28,21 @@ class QueueView:
 
         head = ctk.CTkFrame(self.parent, fg_color="transparent")
         head.grid(row=0, column=0, sticky="ew", padx=22, pady=(18, 6))
-        title_label = ctk.CTkLabel(head, text="Up Next", font=ctk.CTkFont(size=20, weight="bold"))
+        title_label = ctk.CTkLabel(
+            head,
+            text="Up Next",
+            font=self.app._font(20, weight="bold"),
+            text_color=self.app.palette.text,
+        )
         title_label.pack(side="left")
         self.app._themed(title_label, text_color="text")
 
-        self.queue_count_label = ctk.CTkLabel(head, text="", font=ctk.CTkFont(size=12))
+        self.queue_count_label = ctk.CTkLabel(
+            head,
+            text="",
+            font=self.app._font(12),
+            text_color=self.app.palette.muted,
+        )
         self.app._themed(self.queue_count_label, text_color="muted")
         self.queue_count_label.pack(side="left", padx=(12, 0))
 
@@ -42,6 +52,10 @@ class QueueView:
             width=104,
             height=32,
             corner_radius=16,
+            fg_color=self.app.palette.idle,
+            hover_color=self.app.palette.idle_hover,
+            text_color=self.app.palette.text,
+            font=self.app._font(12),
             command=self.app._clear_queue,
         )
         clear_btn.pack(side="right")
@@ -53,6 +67,10 @@ class QueueView:
             width=96,
             height=32,
             corner_radius=16,
+            fg_color=self.app.palette.idle,
+            hover_color=self.app.palette.idle_hover,
+            text_color=self.app.palette.text,
+            font=self.app._font(12),
             command=self.app._export_queue_playlist,
         )
         self.export_btn.pack(side="right", padx=(0, 8))

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import dataclasses
 import json
 import queue
 import sys
 import time
 import tkinter as tk
 import weakref
+from collections import OrderedDict
 from concurrent.futures import Future
 from pathlib import Path
 from tkinter import messagebox
@@ -13,20 +15,29 @@ from tkinter import messagebox
 import customtkinter as ctk
 
 from . import __version__
-from .arabic import display_text
+from .arabic import contains_arabic, display_text
 from .async_bridge import AsyncWorker
 from .cache_manager import AudioCacheManager
 from .config import APP_DIR, PROJECT_ROOT, AppConfig, get_app_dir
 from .downloader import DownloadManager, DownloadProgress, DownloadService, DownloadStatus, DownloadTask
+from .formatting import format_time, table_text
 from .library import MusicLibrary
 from .logging_config import get_logger, setup_logging
 from .models import Track
+from .platform_win32 import (
+    acquire_single_instance as _acquire_single_instance,
+    focus_existing_instance as _focus_existing_instance,
+    os_start_file,
+    set_windows_app_id as _set_windows_app_id,
+    show_in_explorer,
+)
 from .player import EQ_PRESETS, AudioPlayer, normalize_eq_gains
 from .prefetch import PrefetchManager
 from .queue_manager import PlaybackQueue, RepeatMode
 from .search import ProviderSearchStatus, SearchService, StreamExtractor
 from .theme import (
     ACCENT_DEFS,
+    FontCache,
     IconSheet,
     Palette,
     apply_appearance,
@@ -37,7 +48,7 @@ from .lyrics import LyricsService
 from .suggestions import SuggestionService
 from .thumbnails import ThumbnailService
 from .ui.components.player_bar import PlayerBarComponent
-from .ui.components.track_row import TrackRow
+from .ui.components.track_row import TrackRow, TrackThumbLabel
 from .ui.dialogs.mini_player import MiniPlayerWindow
 from .ui.dialogs.settings_dialog import SettingsDialog
 from .ui.views.downloads_view import DownloadsView
@@ -49,25 +60,7 @@ from .ui.views.search_view import SearchView
 logger = get_logger("app")
 
 PAGES = ("search", "library", "downloads", "upnext", "lyrics")
-
-
-def is_probably_arabic(text: str) -> bool:
-    return any("\u0600" <= char <= "\u06ff" for char in text)
-
-
-def format_time(seconds: float) -> str:
-    minutes, seconds = divmod(int(max(0, seconds)), 60)
-    hours, minutes = divmod(minutes, 60)
-    if hours:
-        return f"{hours}:{minutes:02d}:{seconds:02d}"
-    return f"{minutes}:{seconds:02d}"
-
-
-def table_text(text: str, max_chars: int) -> str:
-    clean = " ".join(text.split())
-    if len(clean) > max_chars:
-        clean = f"{clean[: max_chars - 3]}..."
-    return display_text(clean)
+is_probably_arabic = contains_arabic
 
 
 class MagicMusicPlayerApp(ctk.CTk):
@@ -92,20 +85,25 @@ class MagicMusicPlayerApp(ctk.CTk):
         self._ui_queue: queue.Queue[Callable[[], None]] = queue.Queue()
         self._poll_after_id: str | None = None
         self._refresh_after_id: str | None = None
+        self._idle_poll_streak: int = 0
+        self._last_prefetch_check: tuple[str | None, float] = (None, 0.0)
         self._poll_ui_queue()
         self.config_model = AppConfig.load()
         self.config_model.ensure_download_dir()
         self.library = MusicLibrary(get_app_dir() / "library.db")
         self.recent_searches = self._load_recent_searches()
-        self.cache_manager = AudioCacheManager(get_app_dir() / "cache")
+        self.cache_manager = AudioCacheManager(
+            get_app_dir() / "cache",
+            max_size_bytes=self.config_model.cache_max_mb * 1024 * 1024,
+        )
         self.worker = AsyncWorker()
         self.search_service = SearchService()
         self.suggestion_service = SuggestionService()
         self.stream_extractor = StreamExtractor()
 
         self.player = AudioPlayer(
-            on_track_end=lambda: self.dispatch(self._on_track_finished),
-            on_track_error=lambda err: self.dispatch(lambda: self._on_track_playback_error(err)),
+            on_track_end=self._dispatch_player_end,
+            on_track_error=self._dispatch_player_error,
         )
         self.queue = PlaybackQueue()
         self.prefetch_manager = PrefetchManager(
@@ -129,13 +127,17 @@ class MagicMusicPlayerApp(ctk.CTk):
         )
 
         self.icons = IconSheet()
+        self.fonts = FontCache()
         self.thumbnails = ThumbnailService(get_app_dir() / "thumbs")
-        self._art_cache: dict[str, object] = {}
+        self._art_cache: OrderedDict[str, object] = OrderedDict()
         self._art_labels: dict[str, list[tuple[ctk.CTkLabel, int]]] = {}
+        self._thumb_placeholders: dict[tuple[int, float], tk.PhotoImage] = {}
 
         self.current_track: Track | None = None
         self.current_stream_url: str | None = None
         self._current_track_retried: bool = False
+        self._track_retry_count: int = 0
+        self._track_last_retry_pos: float = -1.0
         self.search_future: Future | None = None
         self._search_generation = 0
         self._search_using_cache_generation: int | None = None
@@ -202,7 +204,7 @@ class MagicMusicPlayerApp(ctk.CTk):
         self._apply_shuffle_ui()
         self._restore_session()
 
-        self._refresh_after_id = self.after(500, self._refresh_playback_state)
+        self._refresh_after_id = self.after(1000, self._refresh_playback_state)
         self._bind_hotkeys()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         logger.info("Magic Music Player initialized successfully.")
@@ -211,42 +213,149 @@ class MagicMusicPlayerApp(ctk.CTk):
         """Thread-safe dispatch of a callback to run on Tk's main event loop."""
         self._ui_queue.put(callback)
 
-    def _poll_ui_queue(self) -> None:
-        """Drain callbacks posted from background threads (mpv, worker, etc.)."""
-        while not self._ui_queue.empty():
+    def _dispatch_player_end(self) -> None:
+        gen = self.play_generation
+        self.dispatch(lambda: self._on_track_finished(generation=gen))
+
+    def _dispatch_player_error(self, err: str) -> None:
+        gen = self.play_generation
+        self.dispatch(lambda: self._on_track_playback_error(err, generation=gen))
+
+    def _wake_ui_poll(self) -> None:
+        self._idle_poll_streak = 0
+        after_id = getattr(self, "_poll_after_id", None)
+        if after_id is not None:
             try:
-                fn = self._ui_queue.get_nowait()
-                fn()
-            except Exception as exc:
-                logger.error("Error running dispatched UI callback: %s", exc)
+                self.after_cancel(after_id)
+            except Exception:
+                pass
+            self._poll_after_id = None
         try:
             if self.winfo_exists():
                 self._poll_after_id = self.after(25, self._poll_ui_queue)
         except Exception:
             pass
 
+    def _schedule_playback_refresh(self, delay_ms: int = 50) -> None:
+        after_id = getattr(self, "_refresh_after_id", None)
+        if after_id is not None:
+            try:
+                self.after_cancel(after_id)
+            except Exception:
+                pass
+            self._refresh_after_id = None
+        try:
+            if self.winfo_exists():
+                self._refresh_after_id = self.after(delay_ms, self._refresh_playback_state)
+        except Exception:
+            pass
+
+    def _poll_ui_queue(self) -> None:
+        """Drain callbacks posted from background threads (mpv, worker, etc.)."""
+        ran_work = False
+        while not self._ui_queue.empty():
+            ran_work = True
+            try:
+                fn = self._ui_queue.get_nowait()
+                fn()
+            except Exception as exc:
+                logger.error("Error running dispatched UI callback: %s", exc)
+        if ran_work or self._has_active_background_work():
+            self._idle_poll_streak = 0
+            delay_ms = 25
+        else:
+            self._idle_poll_streak = min(4, getattr(self, "_idle_poll_streak", 0) + 1)
+            delay_ms = (25, 40, 75, 100, 100)[self._idle_poll_streak]
+        try:
+            if self.winfo_exists():
+                self._poll_after_id = self.after(delay_ms, self._poll_ui_queue)
+        except Exception:
+            pass
+
+    def _has_active_background_work(self) -> bool:
+        if getattr(self, "_search_results_pending", False):
+            return True
+        sf = getattr(self, "search_future", None)
+        if sf is not None and not sf.done():
+            return True
+        dm = getattr(self, "download_manager", None)
+        if dm is not None:
+            try:
+                active_cnt, queue_cnt, _ = dm.aggregate_stats()
+                if active_cnt > 0 or queue_cnt > 0:
+                    return True
+            except Exception:
+                pass
+        if getattr(self, "_art_labels", None):
+            return True
+        return False
+
     # ------------------------------------------------------------- theming
+
+    def _font(self, size: int, weight: str = "normal") -> ctk.CTkFont:
+        cache = getattr(self, "fonts", None)
+        if cache is not None:
+            return cache.get(size, weight)
+        return ctk.CTkFont(size=size, weight=weight)
+
+    def _widget_scaling(self, widget: tk.Misc | None = None) -> float:
+        target = widget if widget is not None else self
+        try:
+            return float(ctk.ScalingTracker.get_widget_scaling(target))
+        except Exception:
+            return 1.0
+
+    def _tk_font(self, size: int, weight: str = "normal", widget: tk.Misc | None = None):
+        cache = getattr(self, "fonts", None)
+        if cache is not None:
+            return cache.tk_font(size, weight, self._widget_scaling(widget))
+        return ("Segoe UI", -abs(int(size)), weight)
+
+    def _icon_tk_font(self, size: int, widget: tk.Misc | None = None):
+        icons = getattr(self, "icons", None)
+        if icons is not None and icons.available():
+            return icons.tk_font(size, self._widget_scaling(widget))
+        return self._tk_font(size, "normal", widget)
+
+    def _get_thumb_placeholder(self, size: int, scaling: float) -> tk.PhotoImage:
+        scaled = max(1, round(size * scaling))
+        key = (size, round(scaling, 3))
+        placeholders = getattr(self, "_thumb_placeholders", None)
+        if placeholders is None:
+            placeholders = {}
+            self._thumb_placeholders = placeholders
+        img = placeholders.get(key)
+        if img is None:
+            img = tk.PhotoImage(master=self, width=scaled, height=scaled)
+            placeholders[key] = img
+        return img
 
     def _themed(self, widget: ctk.CTkBaseClass, **mapping: str):
         """Register a widget for live re-theming. mapping: option -> palette token."""
         widget_ref = weakref.ref(widget)
 
         def apply(pal: Palette) -> bool:
-            widget = widget_ref()
-            if widget is None:
+            w = widget_ref()
+            if w is None:
                 return False
             try:
-                if not widget.winfo_exists():
+                if not w.winfo_exists():
                     return False
             except Exception:
                 return False
             options = {}
             for option, token in mapping.items():
                 value = getattr(pal, token, None)
-                if value is not None:
-                    options[option] = value
+                if value is None:
+                    continue
+                try:
+                    if w.cget(option) == value:
+                        continue
+                except Exception:
+                    pass
+                options[option] = value
             if options:
-                widget.configure(**options)
+                w.configure(**options)
             return True
 
         self._themers.append(apply)
@@ -276,7 +385,9 @@ class MagicMusicPlayerApp(ctk.CTk):
         if hasattr(self, "player_bar"):
             self.player_bar.update_volume_ui(int(self.volume_slider.get()), self._muted)
             self.player_bar.update_sleep_timer_ui(self.is_sleep_timer_active())
-        self._render_all_pages()
+        self._repaint_rows()
+        if hasattr(self, "lyrics_view") and hasattr(self.lyrics_view, "retheme"):
+            self.lyrics_view.retheme()
 
     def _cycle_theme(self) -> None:
         self.appearance = "light" if self.appearance == "dark" else "dark"
@@ -299,13 +410,18 @@ class MagicMusicPlayerApp(ctk.CTk):
         brand_label = ctk.CTkLabel(
             brand,
             text="Magic Music",
-            font=ctk.CTkFont(size=19, weight="bold"),
+            font=self._font(19, weight="bold"),
             justify="left",
             text_color=self.palette.text,
         )
         brand_label.pack(anchor="w")
         self._themed(brand_label, text_color="text")
-        subtitle = ctk.CTkLabel(brand, text="M M P   \u00b7   light & ad-free", font=ctk.CTkFont(size=11))
+        subtitle = ctk.CTkLabel(
+            brand,
+            text="M M P   \u00b7   light & ad-free",
+            font=self._font(11),
+            text_color=self.palette.muted,
+        )
         self._themed(subtitle, text_color="muted").pack(anchor="w")
 
         ctk.CTkFrame(sidebar, fg_color="transparent", height=10).grid(row=1, column=0)
@@ -317,6 +433,7 @@ class MagicMusicPlayerApp(ctk.CTk):
             ("upnext", "add", "Up Next"),
             ("lyrics", "music_note", "Lyrics"),
         )
+        nav_font = self._font(13)
         for row_index, (key, glyph_name, label) in enumerate(nav_specs, start=2):
             button = ctk.CTkButton(
                 sidebar,
@@ -326,7 +443,7 @@ class MagicMusicPlayerApp(ctk.CTk):
                 anchor="w",
                 height=40,
                 corner_radius=8,
-                font=ctk.CTkFont(size=13),
+                font=nav_font,
                 fg_color="transparent",
                 hover_color=self.palette.hover,
                 text_color=self.palette.muted,
@@ -353,7 +470,7 @@ class MagicMusicPlayerApp(ctk.CTk):
             fg_color=self.palette.idle,
             hover_color=self.palette.idle_hover,
             text_color=self.palette.text,
-            font=self.icons.font(14) if self.icons.available() else ctk.CTkFont(size=12),
+            font=self.icons.font(14) if self.icons.available() else self._font(12),
             command=self._cycle_theme,
         )
         theme_button.pack(side="left")
@@ -368,7 +485,7 @@ class MagicMusicPlayerApp(ctk.CTk):
             fg_color=self.palette.idle,
             hover_color=self.palette.idle_hover,
             text_color=self.palette.text,
-            font=ctk.CTkFont(size=14),
+            font=self._font(14),
             command=self.open_mini_player,
         )
         mini_button.pack(side="left", padx=(4, 0))
@@ -383,7 +500,7 @@ class MagicMusicPlayerApp(ctk.CTk):
             fg_color=self.palette.idle,
             hover_color=self.palette.idle_hover,
             text_color=self.palette.text,
-            font=self.icons.font(14) if self.icons.available() else ctk.CTkFont(size=12),
+            font=self.icons.font(14) if self.icons.available() else self._font(12),
             command=self._open_settings,
         )
         settings_button.pack(side="right")
@@ -507,6 +624,22 @@ class MagicMusicPlayerApp(ctk.CTk):
 
     # ------------------------------------------------------------ thumbnails & art
 
+    def _make_track_art_label(self, parent: tk.Misc, track: Track, size: int) -> TrackThumbLabel:
+        scaling = self._widget_scaling(parent)
+        label = TrackThumbLabel(
+            parent,
+            placeholder_image=self._get_thumb_placeholder(size, scaling),
+            text=self.icons.glyph("music_note"),
+            font=self._icon_tk_font(int(size * 0.42), parent),
+            bg=self.palette.surface_alt,
+            fg=self.palette.muted,
+            scaling=scaling,
+            appearance=self.appearance,
+        )
+        if track.thumbnail_url:
+            self._request_art(track, label, size)
+        return label
+
     def _make_art_label(self, parent: ctk.CTkFrame, track: Track, size: int) -> ctk.CTkLabel:
         label = ctk.CTkLabel(
             parent,
@@ -522,11 +655,13 @@ class MagicMusicPlayerApp(ctk.CTk):
             self._request_art(track, label, size)
         return label
 
-    def _request_art(self, track: Track, label: ctk.CTkLabel, size: int) -> None:
+    def _request_art(self, track: Track, label: object, size: int) -> None:
         key = self.thumbnails.cache_key(track)
         cache_key = f"{key}@{size}"
         cached_image = self._art_cache.get(cache_key)
         if cached_image is not None:
+            if hasattr(self._art_cache, "move_to_end"):
+                self._art_cache.move_to_end(cache_key)
             try:
                 if label.winfo_exists():
                     label.configure(image=cached_image, text="")
@@ -535,7 +670,10 @@ class MagicMusicPlayerApp(ctk.CTk):
             return
 
         def deliver(resolved_key: str, png_path: Path | None) -> None:
-            self.after(0, lambda: self._deliver_art(resolved_key, png_path))
+            if hasattr(self, "dispatch"):
+                self.dispatch(lambda: self._deliver_art(resolved_key, png_path))
+            else:
+                self.after(0, lambda: self._deliver_art(resolved_key, png_path))
 
         self._art_labels.setdefault(key, []).append((label, size))
         cached = self.thumbnails.cached_png(track)
@@ -543,6 +681,8 @@ class MagicMusicPlayerApp(ctk.CTk):
             self._deliver_art(key, cached)
             return
         self.thumbnails.load_async(track, self.worker, deliver)
+        if hasattr(self, "_wake_ui_poll"):
+            self._wake_ui_poll()
 
     def _deliver_art(self, key: str, png_path: Path | None) -> None:
         if png_path is None:
@@ -558,13 +698,21 @@ class MagicMusicPlayerApp(ctk.CTk):
 
                     pil_image = self.thumbnails.get_cached_pil(key)
                     if pil_image is None and png_path is not None:
-                        pil_image = Image.open(png_path)
+                        with Image.open(png_path) as opened:
+                            opened.load()
+                            pil_image = opened.copy()
                     image = ctk.CTkImage(light_image=pil_image, size=(size, size))
                 except Exception:
                     continue
-                if len(self._art_cache) > 240:
-                    self._art_cache.clear()
                 self._art_cache[cache_key] = image
+                if hasattr(self._art_cache, "move_to_end"):
+                    self._art_cache.move_to_end(cache_key)
+                while len(self._art_cache) > 120:
+                    if hasattr(self._art_cache, "popitem"):
+                        self._art_cache.popitem(last=False)
+                    else:
+                        self._art_cache.clear()
+                        break
             try:
                 if label.winfo_exists():
                     label.configure(image=image, text="")
@@ -634,6 +782,7 @@ class MagicMusicPlayerApp(ctk.CTk):
         def provider_status(status: ProviderSearchStatus) -> None:
             self.dispatch(lambda: self._update_search_provider_status(status, generation))
 
+        self._wake_ui_poll()
         self.search_future = self.worker.submit(
             self.search_service.search(
                 query,
@@ -768,7 +917,7 @@ class MagicMusicPlayerApp(ctk.CTk):
         self.toast(f"Found {len(tracks)} tracks")
 
         # Predictively pre-warm the top search result for instant zero-wait playback
-        if tracks:
+        if tracks and not getattr(self, "_is_closed", False):
             top_track = tracks[0]
             if (
                 not top_track.id.startswith("local:")
@@ -837,7 +986,8 @@ class MagicMusicPlayerApp(ctk.CTk):
         self.track_artist_label.configure(text="Local file")
         self.download_current_button.configure(state="disabled")
         self.heart_current_button.configure(state="disabled", text=self._glyph_or("heart"))
-        self.player.play(str(path))
+        self.player.play(str(path), is_local_file=True)
+        self._schedule_playback_refresh(50)
         self.toast(f"Playing {table_text(path.stem, 40)}")
 
     def _open_downloads_folder(self) -> None:
@@ -885,11 +1035,7 @@ class MagicMusicPlayerApp(ctk.CTk):
         self._start_search()
 
     def _show_in_explorer(self, file_path: str) -> None:
-        import subprocess
-        path = Path(file_path).resolve()
-        if path.exists():
-            subprocess.Popen(f'explorer /select,"{path}"')
-        else:
+        if not show_in_explorer(file_path):
             self.toast("File not found on disk.")
 
     def _delete_downloaded_file(self, file_path: str) -> None:
@@ -1077,20 +1223,24 @@ class MagicMusicPlayerApp(ctk.CTk):
         if previous_track_id is not None:
             changed_track_ids.add(previous_track_id)
         self._repaint_rows(changed_track_ids)
+        if not is_retry:
+            self._track_retry_count = 0
+            self._track_last_retry_pos = -1.0
         self._current_track_retried = is_retry
 
         # Fast-path 1: Local downloaded track (0ms)
         clean_url = track.webpage_url[6:] if track.webpage_url.startswith("local:") else track.webpage_url
         if not clean_url.startswith("http://") and not clean_url.startswith("https://") and Path(clean_url).is_file():
-            self._start_playing_stream(clean_url, {}, track)
+            self._start_playing_stream(clean_url, {}, track, is_retry=is_retry)
             return
 
         # Fast-path 2: On-disk audio cache (0ms)
         if not is_retry:
-            cached_file = self.cache_manager.get_cached_audio(track.id)
+            expected_dur = float(track.duration) if track.duration else 0.0
+            cached_file = self.cache_manager.get_cached_audio(track.id, expected_duration=expected_dur)
             if cached_file and cached_file.is_file():
                 logger.debug("Disk audio cache hit for %s", track.id)
-                self._start_playing_stream(str(cached_file), {}, track)
+                self._start_playing_stream(str(cached_file), {}, track, is_retry=is_retry)
                 return
 
         # Fast-path 3: In-memory stream URL cache (<1ms)
@@ -1098,7 +1248,7 @@ class MagicMusicPlayerApp(ctk.CTk):
             cached_stream = self.stream_extractor.get_cached_stream(track.webpage_url)
             if cached_stream is not None:
                 logger.debug("In-memory stream cache hit for %s", track.webpage_url)
-                self._start_playing_stream(cached_stream.url, cached_stream.headers, track)
+                self._start_playing_stream(cached_stream.url, cached_stream.headers, track, is_retry=is_retry)
                 return
 
         # Network path: scrape via yt-dlp
@@ -1107,22 +1257,36 @@ class MagicMusicPlayerApp(ctk.CTk):
         self.toast("Refreshing stream..." if is_retry else "Extracting audio stream...")
         self.worker.submit(
             self.stream_extractor.get_audio_stream(track.webpage_url),
-            lambda future, gen=generation: self.dispatch(lambda: self._apply_stream(future, gen)),
+            lambda future, gen=generation, retry=is_retry: self.dispatch(
+                lambda: self._apply_stream(future, gen, is_retry=retry)
+            ),
         )
 
-    def _start_playing_stream(self, stream_url: str, headers: dict[str, str], track: Track) -> None:
+    def _start_playing_stream(
+        self, stream_url: str, headers: dict[str, str], track: Track, *, is_retry: bool = False
+    ) -> None:
         self.current_stream_url = stream_url
         restore_pos = getattr(self, "_pending_restore_position", None)
         self._pending_restore_position = None
         start_pos = restore_pos if (restore_pos is not None and restore_pos > 0) else 0.0
-        self.player.play(stream_url, headers, start_pos=start_pos)
+        expected_dur = float(track.duration) if track.duration else 0.0
+        is_local_user = track.id.startswith("local:") or (track.source or "").lower() == "local"
+        self.player.play(
+            stream_url,
+            headers,
+            start_pos=start_pos,
+            expected_duration=expected_dur,
+            is_local_file=is_local_user,
+        )
+        self._schedule_playback_refresh(50)
         self.play_button.configure(state="normal", text=self._glyph_or("pause"))
         self.player_bar.set_track_info(track)
-        try:
-            self.library.record_play(track)
-            self.library_view.invalidate()
-        except Exception as exc:
-            logger.warning("Could not record play: %s", exc)
+        if not is_retry:
+            try:
+                self.library.record_play(track)
+                self.library_view.invalidate()
+            except Exception as exc:
+                logger.warning("Could not record play: %s", exc)
         self._update_heart_current()
         if self.active_page == "upnext":
             self.queue_view.render()
@@ -1130,9 +1294,26 @@ class MagicMusicPlayerApp(ctk.CTk):
             self.lyrics_view.render(force=True)
         self.prefetch_manager.check_prefetch()
         if getattr(self.config_model, "enable_stream_cache", True) and stream_url.startswith(("http://", "https://")):
-            self.cache_manager.cache_stream_in_background(track.id, stream_url, headers)
+            current_gen = self.play_generation
+            track_id = track.id
+            track_dur = float(track.duration) if track.duration else 0.0
+            self.after(
+                1500,
+                lambda: (
+                    self.cache_manager.cache_stream_in_background(
+                        track_id, stream_url, headers, expected_duration=track_dur
+                    )
+                    if (
+                        not getattr(self, "_is_closed", False)
+                        and self.play_generation == current_gen
+                        and self.current_track
+                        and self.current_track.id == track_id
+                    )
+                    else None
+                ),
+            )
 
-    def _apply_stream(self, future: Future, generation: int) -> None:
+    def _apply_stream(self, future: Future, generation: int, *, is_retry: bool = False) -> None:
         if generation != self.play_generation:
             return
         try:
@@ -1145,21 +1326,84 @@ class MagicMusicPlayerApp(ctk.CTk):
             return
 
         if self.current_track is not None:
-            self._start_playing_stream(stream.url, stream.headers, self.current_track)
+            if (not self.current_track.duration or self.current_track.duration <= 0) and stream.duration:
+                try:
+                    self.current_track = dataclasses.replace(self.current_track, duration=int(stream.duration))
+                    if hasattr(self, "player_bar"):
+                        self.player_bar.set_track_info(self.current_track)
+                except Exception:
+                    pass
+            self._start_playing_stream(stream.url, stream.headers, self.current_track, is_retry=is_retry)
 
-    def _on_track_playback_error(self, error_msg: str) -> None:
+    def _on_track_playback_error(self, error_msg: str, *, generation: int | None = None) -> None:
         """Handle playback error or stream expiration reported by AudioPlayer."""
+        if generation is not None and generation != self.play_generation:
+            return
         logger.warning("AudioPlayer reported playback error: %s", error_msg)
-        if self.current_track is not None and not self._current_track_retried:
-            if not self.current_track.id.startswith("local:"):
-                self.stream_extractor._stream_cache.pop(self.current_track.webpage_url, None)
-                logger.info("Retrying stream extraction for %s", self.current_track.title)
+        if self.current_track is not None and not self.current_track.id.startswith("local:"):
+            last_pos = getattr(self.player, "_last_position", 0.0)
+            last_retry_pos = getattr(self, "_track_last_retry_pos", -1.0)
+            retry_count = getattr(self, "_track_retry_count", 0)
+
+            # If playback made significant forward progress (>= 4.0s) since previous retry, reset retry budget
+            if last_pos >= (last_retry_pos + 4.0):
+                retry_count = 0
+
+            max_retries = 3
+            if retry_count < max_retries:
+                self._track_retry_count = retry_count + 1
+                self._track_last_retry_pos = last_pos
+                self._current_track_retried = True
+                if last_pos > 0.0:
+                    self._pending_restore_position = last_pos
+                stream_ext = getattr(self, "stream_extractor", None)
+                if stream_ext is not None:
+                    if hasattr(stream_ext, "invalidate_stream"):
+                        stream_ext.invalidate_stream(self.current_track.webpage_url)
+                    cache = getattr(stream_ext, "_stream_cache", None)
+                    if isinstance(cache, dict):
+                        cache.pop(self.current_track.webpage_url, None)
+                cache_mgr = getattr(self, "cache_manager", None)
+                if cache_mgr is not None:
+                    cache_mgr.remove_cached_audio(self.current_track.id)
+                logger.info(
+                    "Retrying/resuming stream for %s at position %.1fs (attempt %d/%d)",
+                    self.current_track.title,
+                    last_pos,
+                    self._track_retry_count,
+                    max_retries,
+                )
                 self._begin_playback(self.current_track, is_retry=True)
                 return
-        self.toast("Playback error.")
-        self.play_button.configure(text=self._glyph_or("play"))
 
-    def _on_track_finished(self) -> None:
+        self.current_stream_url = None
+        if hasattr(self, "toast"):
+            self.toast("Playback error. Press Play to retry.")
+        if hasattr(self, "play_button"):
+            self.play_button.configure(state="normal", text=self._glyph_or("play"))
+
+    def _on_track_finished(self, *, generation: int | None = None) -> None:
+        if generation is not None and generation != self.play_generation:
+            return
+        is_local_user = False
+        if self.current_track is not None:
+            is_local_user = self.current_track.id.startswith("local:") or (self.current_track.source or "").lower() == "local"
+
+        if not is_local_user and self.current_track is not None and self.current_track.duration and self.current_track.duration > 10:
+            last_pos = getattr(self.player, "_last_position", 0.0)
+            expected_dur = float(self.current_track.duration)
+            if last_pos < max(0.0, expected_dur - 4.0) and last_pos < (expected_dur * 0.95):
+                logger.warning(
+                    "Track finished event received prematurely at %.1fs / %.1fs; routing to playback error handler",
+                    last_pos,
+                    expected_dur,
+                )
+                cache_mgr = getattr(self, "cache_manager", None)
+                if cache_mgr is not None:
+                    cache_mgr.remove_cached_audio(self.current_track.id)
+                self._on_track_playback_error("Stream connection dropped prematurely")
+                return
+
         if self._sleep_timer_end_of_track:
             self.cancel_sleep_timer()
             self.player.stop()
@@ -1240,13 +1484,24 @@ class MagicMusicPlayerApp(ctk.CTk):
         self._begin_playback(previous)
 
     def _toggle_pause(self) -> None:
-        if self.current_stream_url is None:
+        if self.current_stream_url is None or self.player.is_idle():
             target = self.current_track or self.queue.current
             if target is not None:
-                self._begin_playback(target)
+                last_pos = getattr(self.player, "_last_position", 0.0)
+                if last_pos > 0.0:
+                    self._pending_restore_position = last_pos
+                stream_ext = getattr(self, "stream_extractor", None)
+                if stream_ext is not None:
+                    if hasattr(stream_ext, "invalidate_stream"):
+                        stream_ext.invalidate_stream(target.webpage_url)
+                    cache = getattr(stream_ext, "_stream_cache", None)
+                    if isinstance(cache, dict):
+                        cache.pop(target.webpage_url, None)
+                self._begin_playback(target, is_retry=True)
                 return
         paused = self.player.toggle_pause()
-        self.play_button.configure(text=self._glyph_or("play" if paused else "pause"))
+        self.play_button.configure(state="normal", text=self._glyph_or("play" if paused else "pause"))
+        self._schedule_playback_refresh(200 if not paused else 500)
         self.focus_set()
 
     def _cycle_repeat(self) -> None:
@@ -1373,22 +1628,31 @@ class MagicMusicPlayerApp(ctk.CTk):
             logger.warning("Could not persist volume setting: %s", exc)
 
     def _refresh_playback_state(self) -> None:
-        try:
-            if not self.winfo_exists():
-                return
-            state = self.player.state()
-        except Exception:
-            state = None
-        if state is not None and hasattr(self, "player_bar"):
-            self.player_bar.update_playback_state(state)
-            if self.active_page == "lyrics" and hasattr(self, "lyrics_view"):
-                self.lyrics_view.update_playback_position(state.position)
-            if not state.paused and state.duration > 0 and (state.duration - state.position) < 30.0:
-                if hasattr(self, "prefetch_manager"):
-                    self.prefetch_manager.check_prefetch()
+        if self.current_track is None and self.current_stream_url is None:
+            delay_ms = 1000
+        else:
+            try:
+                if not self.winfo_exists():
+                    return
+                state = self.player.state()
+            except Exception:
+                state = None
+            if state is not None and hasattr(self, "player_bar"):
+                self.player_bar.update_playback_state(state)
+                if self.active_page == "lyrics" and hasattr(self, "lyrics_view"):
+                    self.lyrics_view.update_playback_position(state.position)
+                if not state.paused and state.duration > 0 and (state.duration - state.position) < 30.0:
+                    if hasattr(self, "prefetch_manager"):
+                        track_id = self.current_track.id if self.current_track is not None else None
+                        last_id, last_at = getattr(self, "_last_prefetch_check", (None, 0.0))
+                        now = time.monotonic()
+                        if track_id != last_id or (now - last_at) >= 5.0:
+                            self._last_prefetch_check = (track_id, now)
+                            self.prefetch_manager.check_prefetch()
+            delay_ms = 200 if (state is not None and not state.paused) else 500
         try:
             if self.winfo_exists():
-                self._refresh_after_id = self.after(200, self._refresh_playback_state)
+                self._refresh_after_id = self.after(delay_ms, self._refresh_playback_state)
         except Exception:
             pass
 
@@ -1592,6 +1856,8 @@ class MagicMusicPlayerApp(ctk.CTk):
 
     def _download_track(self, track: Track) -> None:
         self.download_manager.enqueue(track)
+        if hasattr(self, "_wake_ui_poll"):
+            self._wake_ui_poll()
         self.toast(f"Downloading: {table_text(track.title, 45)}")
 
     def _on_download_task_update(self, task: DownloadTask) -> None:
@@ -1613,6 +1879,17 @@ class MagicMusicPlayerApp(ctk.CTk):
                         pass
         else:
             self.download_progress.set(0.0)
+            if (
+                task.status != DownloadStatus.COMPLETED
+                and self.active_page == "downloads"
+                and hasattr(self, "downloads_view")
+            ):
+                try:
+                    self.downloads_view.downloads_count_label.configure(
+                        text=self.downloads_view._count_text
+                    )
+                except Exception:
+                    pass
 
         if task.status == DownloadStatus.COMPLETED:
             self.downloads_view.invalidate()
@@ -1622,6 +1899,10 @@ class MagicMusicPlayerApp(ctk.CTk):
                 self.downloads_view.render()
         elif task.status == DownloadStatus.FAILED:
             self.toast(f"Download failed: {(task.error or '')[:60]}")
+        elif task.status == DownloadStatus.CANCELLED:
+            self.toast(f"Cancelled: {table_text(task.track.title, 35)}")
+        if self.active_page == "downloads" and hasattr(self.downloads_view, "refresh_tasks"):
+            self.downloads_view.refresh_tasks()
 
     # ------------------------------------------------------------ settings
 
@@ -1660,7 +1941,7 @@ class MagicMusicPlayerApp(ctk.CTk):
             corner_radius=16,
             fg_color=self.palette.surface,
             text_color=self.palette.text,
-            font=ctk.CTkFont(size=12),
+            font=self._font(12),
             height=32,
         )
         label.place(relx=0.5, rely=0.0, y=14, anchor="n")
@@ -1723,61 +2004,6 @@ class MagicMusicPlayerApp(ctk.CTk):
             logger.warning("Error during close: %s", exc)
         finally:
             self.destroy()
-
-
-def os_start_file(path: Path) -> None:
-    import os
-    import subprocess
-
-    try:
-        os.startfile(path)  # type: ignore[attr-defined]
-    except AttributeError:
-        subprocess.Popen(["xdg-open", str(path)])
-
-
-def _set_windows_app_id() -> None:
-    if sys.platform == "win32":
-        try:
-            import ctypes
-
-            app_id = "MagicMusicPlayer.MMP.Desktop"
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
-        except Exception as exc:
-            logger.debug("Could not set AppUserModelID: %s", exc)
-
-
-def _acquire_single_instance() -> bool:
-    if sys.platform != "win32":
-        return True
-    import ctypes
-
-    ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\MagicMusicPlayerSingleInstance")
-    return ctypes.windll.kernel32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
-
-
-def _focus_existing_instance() -> None:
-    if sys.platform != "win32":
-        return
-    import ctypes
-    from ctypes import wintypes
-
-    user32 = ctypes.windll.user32
-    found = []
-    proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-
-    def callback(hwnd, _lparam):
-        length = user32.GetWindowTextLengthW(hwnd)
-        if length:
-            buffer = ctypes.create_unicode_buffer(length + 1)
-            user32.GetWindowTextW(hwnd, buffer, length + 1)
-            if buffer.value.startswith("Magic Music Player"):
-                found.append(hwnd)
-        return True
-
-    user32.EnumWindows(proc(callback), 0)
-    if found:
-        user32.ShowWindow(found[0], 9)
-        user32.SetForegroundWindow(found[0])
 
 
 def main() -> None:

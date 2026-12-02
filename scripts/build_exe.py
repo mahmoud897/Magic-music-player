@@ -37,7 +37,7 @@ def build_pyinstaller():
         "--paths=src",
         f"--add-data={icon_path};assets",
         "--collect-all=customtkinter",
-        "--collect-all=yt_dlp",
+        "--collect-submodules=yt_dlp",
         "--collect-all=arabic_reshaper",
         "--collect-all=bidi",
         "--hidden-import=PIL",
@@ -46,6 +46,17 @@ def build_pyinstaller():
         "--hidden-import=mpv",
         "--hidden-import=sqlite3",
         "--hidden-import=darkdetect",
+        "--exclude-module=PIL._avif",
+        "--exclude-module=pytest",
+        "--exclude-module=_pytest",
+        "--exclude-module=pygments",
+        "--exclude-module=setuptools",
+        "--exclude-module=pip",
+        "--exclude-module=PyInstaller",
+        "--exclude-module=pydoc",
+        "--exclude-module=doctest",
+        "--exclude-module=tkinter.test",
+        "--exclude-module=test",
         "--clean",
         "-y",
         str(ROOT / "run.py"),
@@ -76,8 +87,6 @@ def bundle_tools_and_assets():
         if src_dll.exists():
             print(f"Copying {dll_name}...")
             shutil.copy2(src_dll, target_mpv / dll_name)
-            # Also copy to root directory next to .exe for foolproof DLL loading
-            shutil.copy2(src_dll, PACKAGE_DIR / dll_name)
 
     # Create empty downloads folder
     (PACKAGE_DIR / "downloads").mkdir(parents=True, exist_ok=True)
@@ -116,7 +125,7 @@ Enjoy listening!
 def create_zip_archive():
     print(f">>> Creating ZIP archive: {ZIP_NAME}...")
     zip_path = DIST_DIR / ZIP_NAME
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for file_path in PACKAGE_DIR.rglob("*"):
             if file_path.is_file():
                 arcname = file_path.relative_to(DIST_DIR)

@@ -34,13 +34,14 @@ class SearchView:
         entry_wrap.grid_columnconfigure(0, weight=1)
 
         self.search_var = tk.StringVar()
+        small_pill_font = self.app._font(11)
         self.search_entry = ctk.CTkEntry(
             entry_wrap,
             textvariable=self.search_var,
             height=42,
             corner_radius=21,
             placeholder_text="Search music  \u00b7  Arabic supported",
-            font=ctk.CTkFont(size=14),
+            font=self.app._font(14),
             fg_color=self.app.palette.surface,
             text_color=self.app.palette.text,
             border_color=self.app.palette.idle,
@@ -64,7 +65,7 @@ class SearchView:
             fg_color="transparent",
             hover_color=self.app.palette.hover,
             text_color=self.app.palette.muted,
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=self.app._font(12, weight="bold"),
             command=self._on_clear_search,
         )
         self.clear_search_button.grid(row=0, column=1, padx=(6, 0))
@@ -80,7 +81,9 @@ class SearchView:
             width=110,
             height=42,
             corner_radius=21,
-            font=ctk.CTkFont(size=13, weight="bold"),
+            font=self.app._font(13, weight="bold"),
+            fg_color=self.app.palette.accent,
+            hover_color=self.app.palette.accent_hover,
             text_color="#ffffff",
             command=self.app._start_search,
         )
@@ -92,32 +95,18 @@ class SearchView:
         self._recent_label = ctk.CTkLabel(
             self.recent_frame,
             text="Recent",
-            font=ctk.CTkFont(size=11),
+            font=small_pill_font,
             text_color=self.app.palette.muted,
         )
         self.app._themed(self._recent_label, text_color="muted")
         self._recent_buttons: list[ctk.CTkButton] = []
-        for _ in range(5):
-            button = ctk.CTkButton(
-                self.recent_frame,
-                text="",
-                width=80,
-                height=26,
-                corner_radius=13,
-                font=ctk.CTkFont(size=11),
-                fg_color=self.app.palette.idle,
-                hover_color=self.app.palette.idle_hover,
-                text_color=self.app.palette.text,
-            )
-            self.app._themed(button, fg_color="idle", hover_color="idle_hover", text_color="text")
-            self._recent_buttons.append(button)
         self._clear_recent_button = ctk.CTkButton(
             self.recent_frame,
             text="Clear",
             width=44,
             height=26,
             corner_radius=13,
-            font=ctk.CTkFont(size=11),
+            font=small_pill_font,
             fg_color="transparent",
             hover_color=self.app.palette.hover,
             text_color=self.app.palette.muted,
@@ -133,27 +122,13 @@ class SearchView:
         self._suggest_label = ctk.CTkLabel(
             self.suggestions_frame,
             text="Suggestions",
-            font=ctk.CTkFont(size=11),
+            font=small_pill_font,
             text_color=self.app.palette.muted,
         )
         self.app._themed(self._suggest_label, text_color="muted")
         self._suggest_label.pack(side="left", padx=(2, 7))
 
         self._suggest_buttons: list[ctk.CTkButton] = []
-        for _ in range(5):
-            button = ctk.CTkButton(
-                self.suggestions_frame,
-                text="",
-                width=80,
-                height=26,
-                corner_radius=13,
-                font=ctk.CTkFont(size=11),
-                fg_color=self.app.palette.surface_alt,
-                hover_color=self.app.palette.hover,
-                text_color=self.app.palette.text,
-            )
-            self.app._themed(button, fg_color="surface_alt", hover_color="hover", text_color="text")
-            self._suggest_buttons.append(button)
 
         self.provider_progress_frame = ctk.CTkFrame(top, fg_color="transparent")
         self.provider_progress_frame.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
@@ -162,7 +137,7 @@ class SearchView:
             label = ctk.CTkLabel(
                 self.provider_progress_frame,
                 text=provider,
-                font=ctk.CTkFont(size=11),
+                font=small_pill_font,
                 text_color=self.app.palette.muted,
             )
             self.app._themed(label, text_color="muted")
@@ -190,6 +165,20 @@ class SearchView:
         self.recent_frame.grid()
         self._recent_label.pack(side="left", padx=(2, 7))
         self._clear_recent_button.pack(side="right", padx=(4, 0))
+        while len(self._recent_buttons) < len(queries):
+            button = ctk.CTkButton(
+                self.recent_frame,
+                text="",
+                width=80,
+                height=26,
+                corner_radius=13,
+                font=self.app._font(11),
+                fg_color=self.app.palette.idle,
+                hover_color=self.app.palette.idle_hover,
+                text_color=self.app.palette.text,
+            )
+            self.app._themed(button, fg_color="idle", hover_color="idle_hover", text_color="text")
+            self._recent_buttons.append(button)
         for index, button in enumerate(self._recent_buttons):
             if index < len(queries):
                 query = queries[index]
@@ -277,6 +266,21 @@ class SearchView:
 
         self.recent_frame.grid_remove()
         self.suggestions_frame.grid()
+
+        while len(self._suggest_buttons) < len(suggestions):
+            button = ctk.CTkButton(
+                self.suggestions_frame,
+                text="",
+                width=80,
+                height=26,
+                corner_radius=13,
+                font=self.app._font(11),
+                fg_color=self.app.palette.surface_alt,
+                hover_color=self.app.palette.hover,
+                text_color=self.app.palette.text,
+            )
+            self.app._themed(button, fg_color="surface_alt", hover_color="hover", text_color="text")
+            self._suggest_buttons.append(button)
 
         for idx, btn in enumerate(self._suggest_buttons):
             if idx < len(suggestions):
@@ -390,7 +394,7 @@ class SearchView:
 
             if end_idx < len(tracks):
                 if hasattr(self.app, "after"):
-                    self._pending_chunk_after_id = self.app.after(10, lambda: render_slice(end_idx))
+                    self._pending_chunk_after_id = self.app.after(1, lambda: render_slice(end_idx))
                 else:
                     render_slice(end_idx)
             else:
@@ -404,10 +408,12 @@ class SearchView:
             return
         self._clear_empty()
         self._empty_message = message
+        font_fn = getattr(self.app, "_font", None)
+        font = font_fn(13) if callable(font_fn) else ctk.CTkFont(size=13)
         self._empty_label = ctk.CTkLabel(
             self.results_frame,
             text=message,
-            font=ctk.CTkFont(size=13),
+            font=font,
             text_color=self.app.palette.muted,
             justify="center",
         )

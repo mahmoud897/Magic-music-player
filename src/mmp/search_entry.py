@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 import tkinter as tk
+from collections.abc import Callable
 
 from .arabic import (
     contains_arabic,
@@ -39,6 +40,7 @@ class SearchEntryController:
         self._on_change = on_change
         self._logical = ""
         self._caret = 0
+        self._sel_anchor: int | None = None
         self._undo: list[tuple[str, int]] = []
         self._redo: list[tuple[str, int]] = []
         self._undo_stamp = 0.0
@@ -54,6 +56,7 @@ class SearchEntryController:
             self._snapshot(mergeable=False)
         self._logical = text
         self._caret = len(text)
+        self._sel_anchor = None
         self._project()
 
     def clear(self) -> None:
@@ -80,6 +83,7 @@ class SearchEntryController:
             return
         self._redo.append((self._logical, self._caret))
         self._logical, self._caret = self._undo.pop()
+        self._sel_anchor = None
         self._undo_mergeable = False
         self._project()
 
@@ -88,6 +92,7 @@ class SearchEntryController:
             return
         self._undo.append((self._logical, self._caret))
         self._logical, self._caret = self._redo.pop()
+        self._sel_anchor = None
         self._undo_mergeable = False
         self._project()
 
@@ -95,6 +100,11 @@ class SearchEntryController:
 
     def _attach(self) -> None:
         entry = self._entry
+        inner = getattr(entry, "_entry", entry)
+        try:
+            inner.configure(exportselection=False)
+        except Exception:
+            pass
         entry.bind("<Key>", self._on_key)
         entry.bind("<<Paste>>", self._on_paste)
         entry.bind("<<Copy>>", self._on_copy)
@@ -108,6 +118,7 @@ class SearchEntryController:
         char = getattr(event, "char", "") or ""
         state = int(getattr(event, "state", 0) or 0)
         ctrl = bool(state & _CTRL_MASK)
+        shift = bool(state & _SHIFT_MASK)
 
         if keysym == "BackSpace":
             if ctrl:
@@ -121,15 +132,30 @@ class SearchEntryController:
             else:
                 self._delete_ahead()
             return "break"
-        if keysym == "Home" and not state & _SHIFT_MASK:
+        if keysym == "Home":
+            if shift:
+                if self._sel_anchor is None:
+                    self._sel_anchor = self._caret
+            else:
+                self._sel_anchor = None
             self._caret = 0
             self._project()
             return "break"
-        if keysym == "End" and not state & _SHIFT_MASK:
+        if keysym == "End":
+            if shift:
+                if self._sel_anchor is None:
+                    self._sel_anchor = self._caret
+            else:
+                self._sel_anchor = None
             self._caret = len(self._logical)
             self._project()
             return "break"
-        if keysym in ("Left", "Right") and not state & _SHIFT_MASK:
+        if keysym in ("Left", "Right"):
+            if shift:
+                if self._sel_anchor is None:
+                    self._sel_anchor = self._caret
+            else:
+                self._sel_anchor = None
             self._step(keysym)
             return "break"
         if keysym in ("Up", "Down", "Return", "Tab"):
@@ -140,6 +166,8 @@ class SearchEntryController:
                 return "break"
             return None
         if ctrl and keysym.lower() == "a":
+            self._sel_anchor = 0 if self._logical else None
+            self._caret = len(self._logical)
             try:
                 self._entry.select_range(0, "end")
                 self._entry.icursor("end")
@@ -247,14 +275,34 @@ class SearchEntryController:
             self._insert(text)
         return "break"
 
-    def _on_copy(self, _event) -> str:
+    def _widget_selected_text(self) -> str:
         try:
-            selected = self._entry.selection_get()
+            if not self._entry.select_present():
+                return ""
         except Exception:
-            return "break"
-        if selected:
+            return ""
+        try:
+            first = int(self._entry.index("sel.first"))
+            last = int(self._entry.index("sel.last"))
+            if first < last:
+                return str(self._entry.get())[first:last]
+        except Exception:
+            pass
+        try:
+            return str(self._entry.selection_get())
+        except Exception:
+            return ""
+
+    def _on_copy(self, _event) -> str:
+        span = self._model_selection_span()
+        if span is not None:
+            text_to_copy = self._logical[span[0] : span[1]]
+        else:
+            raw = self._widget_selected_text()
+            text_to_copy = search_text(raw) if raw else ""
+        if text_to_copy:
             self._entry.clipboard_clear()
-            self._entry.clipboard_append(search_text(selected))
+            self._entry.clipboard_append(text_to_copy)
         return "break"
 
     def _on_cut(self, _event) -> str:
@@ -265,13 +313,21 @@ class SearchEntryController:
                 self._project()
         return "break"
 
-    def _selection_span(self) -> tuple[int, int] | None:
-        try:
-            if not self._entry.select_present():
-                return None
-            selected = search_text(self._entry.selection_get())
-        except Exception:
+    def _model_selection_span(self) -> tuple[int, int] | None:
+        if self._sel_anchor is None or self._sel_anchor == self._caret:
             return None
+        lo = max(0, min(self._sel_anchor, self._caret))
+        hi = min(len(self._logical), max(self._sel_anchor, self._caret))
+        return (lo, hi) if lo < hi else None
+
+    def _selection_span(self) -> tuple[int, int] | None:
+        model_span = self._model_selection_span()
+        if model_span is not None:
+            return model_span
+        raw = self._widget_selected_text()
+        if not raw:
+            return None
+        selected = search_text(raw)
         if not selected:
             return None
         start = self._logical.find(selected)
@@ -281,6 +337,7 @@ class SearchEntryController:
 
     def _remove_selection(self) -> bool:
         span = self._selection_span()
+        self._sel_anchor = None
         if span is None:
             return False
         start, end = span
@@ -292,9 +349,18 @@ class SearchEntryController:
 
     def _on_click(self, _event) -> None:
         try:
-            self._entry.after_idle(self._project)
+            self._entry.after_idle(self._sync_after_click)
         except Exception:
-            self._project()
+            self._sync_after_click()
+
+    def _sync_after_click(self) -> None:
+        try:
+            if self._entry.select_present():
+                return
+        except Exception:
+            pass
+        self._sel_anchor = None
+        self._project()
 
     def _project(self) -> None:
         visual = display_text(self._logical)
@@ -305,7 +371,16 @@ class SearchEntryController:
             if getattr(self, "_current_justify", None) != desired_justify:
                 self._entry.configure(justify=desired_justify)
                 self._current_justify = desired_justify
-            self._entry.select_clear()
+            span = self._model_selection_span()
+            if span is None:
+                self._entry.select_clear()
+            elif span == (0, len(self._logical)) and self._logical:
+                self._entry.select_range(0, "end")
+            else:
+                lo, hi = span
+                vis_a = len(display_text(self._logical[:lo]))
+                vis_b = len(display_text(self._logical[:hi]))
+                self._entry.select_range(min(vis_a, vis_b), max(vis_a, vis_b))
         except Exception:
             pass
         self._park()

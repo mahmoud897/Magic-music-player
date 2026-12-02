@@ -40,8 +40,9 @@ class PrefetchManager:
         if next_track.id.startswith("local:"):
             return
 
-        # Check if already cached on disk
-        if self.cache_manager and self.cache_manager.get_cached_audio(next_track.id) is not None:
+        # Check if already cached on disk (and verified complete)
+        expected_dur = float(next_track.duration) if next_track.duration else 0.0
+        if self.cache_manager and self.cache_manager.get_cached_audio(next_track.id, expected_duration=expected_dur) is not None:
             return
 
         # Check if already cached in memory
@@ -58,16 +59,21 @@ class PrefetchManager:
 
         self.worker.submit(
             self.stream_extractor.get_audio_stream(url),
-            lambda future, target_url=url, tid=track_id: self._on_prefetch_done(target_url, tid, future),
+            lambda future, target_url=url, tid=track_id, dur=expected_dur: self._on_prefetch_done(
+                target_url, tid, dur, future
+            ),
         )
 
-    def _on_prefetch_done(self, url: str, track_id: str, future: Future) -> None:
+    def _on_prefetch_done(self, url: str, track_id: str, expected_dur: float, future: Future) -> None:
         self._pending_urls.discard(url)
         try:
             stream = future.result()
             logger.debug("Successfully prefetched audio stream for %s (valid for %s)", url, stream.expires_at)
             if self.cache_manager is not None and stream and stream.url:
-                self.cache_manager.cache_stream_in_background(track_id, stream.url, stream.headers)
+                final_dur = expected_dur if expected_dur > 0 else float(getattr(stream, "duration", 0.0) or 0.0)
+                self.cache_manager.cache_stream_in_background(
+                    track_id, stream.url, stream.headers, expected_duration=final_dur
+                )
         except Exception as exc:
             logger.debug("Prefetch background extraction failed for %s: %s", url, exc)
 

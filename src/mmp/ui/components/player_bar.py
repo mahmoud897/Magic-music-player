@@ -5,27 +5,12 @@ from typing import TYPE_CHECKING
 
 import customtkinter as ctk
 
-from ...arabic import display_text
+from ...formatting import format_time, table_text
 from ...player import PlaybackState
 
 if TYPE_CHECKING:
     from ...app import MagicMusicPlayerApp
     from ...models import Track
-
-
-def format_time(seconds: float) -> str:
-    minutes, seconds = divmod(int(max(0, seconds)), 60)
-    hours, minutes = divmod(minutes, 60)
-    if hours:
-        return f"{hours}:{minutes:02d}:{seconds:02d}"
-    return f"{minutes}:{seconds:02d}"
-
-
-def table_text(text: str, max_chars: int) -> str:
-    clean = " ".join(text.split())
-    if len(clean) > max_chars:
-        clean = f"{clean[: max_chars - 3]}..."
-    return display_text(clean)
 
 
 class PlayerBarComponent:
@@ -42,7 +27,7 @@ class PlayerBarComponent:
 
     def _build_ui(self) -> None:
         self.frame = self.app._themed(
-            ctk.CTkFrame(self.parent, corner_radius=0, height=100),
+            ctk.CTkFrame(self.parent, corner_radius=0, height=100, fg_color=self.app.palette.surface),
             fg_color="surface",
         )
         self.frame.grid(row=1, column=0, columnspan=2, sticky="ew")
@@ -61,6 +46,8 @@ class PlayerBarComponent:
             width=48,
             height=48,
             corner_radius=8,
+            fg_color=self.app.palette.surface_alt,
+            text_color=self.app.palette.muted,
         )
         self.app._themed(self.art_label, fg_color="surface_alt", text_color="muted")
         self.art_label.pack(side="left", padx=(0, 12))
@@ -72,7 +59,8 @@ class PlayerBarComponent:
             info,
             text="Nothing playing",
             anchor="w",
-            font=ctk.CTkFont(size=13, weight="bold"),
+            font=self.app._font(13, weight="bold"),
+            text_color=self.app.palette.text,
         )
         self.app._themed(self.track_title_label, text_color="text")
         self.track_title_label.pack(fill="x")
@@ -81,7 +69,8 @@ class PlayerBarComponent:
             info,
             text="Search to get started",
             anchor="w",
-            font=ctk.CTkFont(size=11),
+            font=self.app._font(11),
+            text_color=self.app.palette.muted,
         )
         self.app._themed(self.track_artist_label, text_color="muted")
         self.track_artist_label.pack(fill="x")
@@ -93,7 +82,7 @@ class PlayerBarComponent:
 
         transport = ctk.CTkFrame(center, fg_color="transparent")
         transport.grid(row=0, column=0)
-        small_icon_font = self.app.icons.font(14) if self.app.icons.available() else ctk.CTkFont(size=12)
+        small_icon_font = self.app.icons.font(14) if self.app.icons.available() else self.app._font(12)
 
         self.shuffle_button = ctk.CTkButton(
             transport,
@@ -134,7 +123,7 @@ class PlayerBarComponent:
             fg_color=self.app.palette.accent,
             hover_color=self.app.palette.accent_hover,
             text_color="#ffffff",
-            font=self.app.icons.font(20) if self.app.icons.available() else ctk.CTkFont(size=18),
+            font=self.app.icons.font(20) if self.app.icons.available() else self.app._font(18),
             command=self.app._toggle_pause,
         )
         self.play_button.grid(row=0, column=2, padx=6)
@@ -175,7 +164,14 @@ class PlayerBarComponent:
         seek_row.grid(row=1, column=0, sticky="ew", pady=(4, 0), padx=6)
         seek_row.grid_columnconfigure(1, weight=1)
 
-        self.position_label = ctk.CTkLabel(seek_row, text="0:00", width=42, font=ctk.CTkFont(size=10))
+        time_font = self.app._font(10)
+        self.position_label = ctk.CTkLabel(
+            seek_row,
+            text="0:00",
+            width=42,
+            font=time_font,
+            text_color=self.app.palette.muted,
+        )
         self.app._themed(self.position_label, text_color="muted")
         self.position_label.grid(row=0, column=0)
 
@@ -200,13 +196,22 @@ class PlayerBarComponent:
             button_hover_color="accent_hover",
         )
 
-        self.duration_label = ctk.CTkLabel(seek_row, text="0:00", width=42, font=ctk.CTkFont(size=10))
+        self.duration_label = ctk.CTkLabel(
+            seek_row,
+            text="0:00",
+            width=42,
+            font=time_font,
+            text_color=self.app.palette.muted,
+        )
         self.app._themed(self.duration_label, text_color="muted")
         self.duration_label.grid(row=0, column=2)
 
         # ----------------- Right: Heart, Download & Volume -----------------
         right = ctk.CTkFrame(self.frame, fg_color="transparent")
         right.grid(row=0, column=2, sticky="e", padx=(8, 16), pady=(10, 4))
+
+        action_font_15 = self.app.icons.font(15) if self.app.icons.available() else self.app._font(13)
+        action_font_14 = self.app.icons.font(14) if self.app.icons.available() else self.app._font(12)
 
         self.heart_button = ctk.CTkButton(
             right,
@@ -217,7 +222,7 @@ class PlayerBarComponent:
             fg_color="transparent",
             hover_color=self.app.palette.hover,
             text_color=self.app.palette.muted,
-            font=self.app.icons.font(15) if self.app.icons.available() else ctk.CTkFont(size=13),
+            font=action_font_15,
             state="disabled",
             command=self.app._toggle_heart_current,
         )
@@ -233,7 +238,7 @@ class PlayerBarComponent:
             fg_color="transparent",
             hover_color=self.app.palette.hover,
             text_color=self.app.palette.muted,
-            font=self.app.icons.font(15) if self.app.icons.available() else ctk.CTkFont(size=13),
+            font=action_font_15,
             state="disabled",
             command=self.app._download_current,
         )
@@ -249,7 +254,7 @@ class PlayerBarComponent:
             fg_color="transparent",
             hover_color=self.app.palette.hover,
             text_color=self.app.palette.muted,
-            font=self.app.icons.font(14) if self.app.icons.available() else ctk.CTkFont(size=12),
+            font=action_font_14,
             command=self.app._toggle_lyrics_view,
         )
         self.lyrics_button.pack(side="left", padx=2)
@@ -264,7 +269,7 @@ class PlayerBarComponent:
             fg_color="transparent",
             hover_color=self.app.palette.hover,
             text_color=self.app.palette.muted,
-            font=self.app.icons.font(14) if self.app.icons.available() else ctk.CTkFont(size=12),
+            font=action_font_14,
             command=self.app._toggle_auto_radio,
         )
         self.radio_button.pack(side="left", padx=2)
@@ -279,7 +284,7 @@ class PlayerBarComponent:
             fg_color="transparent",
             hover_color=self.app.palette.hover,
             text_color=self.app.palette.muted,
-            font=self.app.icons.font(14) if self.app.icons.available() else ctk.CTkFont(size=12),
+            font=action_font_14,
             command=self._on_sleep_timer_clicked,
         )
         self.sleep_timer_button.pack(side="left", padx=2)
@@ -298,7 +303,7 @@ class PlayerBarComponent:
             fg_color="transparent",
             hover_color=self.app.palette.hover,
             text_color=self.app.palette.muted,
-            font=self.app.icons.font(14) if self.app.icons.available() else ctk.CTkFont(size=12),
+            font=action_font_14,
             command=self._toggle_mute,
         )
         self.app._themed(self.vol_button, hover_color="hover", text_color="muted")
@@ -371,7 +376,7 @@ class PlayerBarComponent:
 
     def _on_seek_release(self, _event: object) -> None:
         self.seeking = False
-        self.app.player.seek_absolute(float(self.seek_slider.get()))
+        self.app.player.seek_absolute(float(self.seek_slider.get()), force=True)
 
     def update_playback_state(self, state: PlaybackState | None) -> None:
         if state is None:
@@ -382,12 +387,15 @@ class PlayerBarComponent:
         except (TypeError, ValueError):
             return
         duration = max(1.0, raw_duration)
-        if getattr(self, "_last_duration", None) != duration:
+        duration_changed = getattr(self, "_last_duration", None) != duration
+        if duration_changed:
             self.seek_slider.configure(to=duration)
             self._last_duration = duration
 
         if not self.seeking:
-            self.seek_slider.set(min(raw_position, duration))
+            target_pos = min(raw_position, duration)
+            if duration_changed or abs(target_pos - float(self.seek_slider.get())) >= 0.05:
+                self.seek_slider.set(target_pos)
             pos_text = format_time(raw_position)
             if getattr(self, "_last_pos_text", None) != pos_text:
                 self.position_label.configure(text=pos_text)

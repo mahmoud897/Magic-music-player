@@ -10,12 +10,101 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
-from yt_dlp import YoutubeDL
-
 from .logging_config import get_logger
 from .models import Track
 
 logger = get_logger("search")
+
+# Lazy-loaded so startup avoids importing yt-dlp's full extractor suite (~590 ms, ~25 MB).
+# Tests can still patch `mmp.search.YoutubeDL` directly.
+YoutubeDL: Any = None
+_ydl_import_lock = threading.Lock()
+
+
+def _get_ydl_class():
+    if YoutubeDL is not None:
+        return YoutubeDL
+    with _ydl_import_lock:
+        from yt_dlp.YoutubeDL import YoutubeDL as _YoutubeDL
+
+        return _YoutubeDL
+
+
+def _create_ydl(options: dict[str, Any], url: str = "") -> Any:
+    """Create a YoutubeDL instance, loading only YouTube/SoundCloud extractors when possible."""
+    if YoutubeDL is not None:
+        return YoutubeDL(options)
+    ydl_cls = _get_ydl_class()
+    if url.startswith("ytsearch"):
+        from yt_dlp.extractor.youtube import YoutubeIE, YoutubeSearchIE
+
+        ydl = ydl_cls(options, auto_init=False)
+        ydl.add_info_extractor(YoutubeSearchIE())
+        ydl.add_info_extractor(YoutubeIE())
+        return ydl
+    if url.startswith("scsearch"):
+        from yt_dlp.extractor.soundcloud import SoundcloudIE, SoundcloudSearchIE
+
+        ydl = ydl_cls(options, auto_init=False)
+        ydl.add_info_extractor(SoundcloudSearchIE())
+        ydl.add_info_extractor(SoundcloudIE())
+        return ydl
+    netloc = urlparse(url).netloc.lower() if url.startswith(("http://", "https://")) else ""
+    if "youtube.com" in netloc or "youtu.be" in netloc:
+        from yt_dlp.extractor.youtube import (
+            YoutubeClipIE,
+            YoutubeConsentRedirectIE,
+            YoutubeIE,
+            YoutubeMusicSearchURLIE,
+            YoutubePlaylistIE,
+            YoutubeSearchURLIE,
+            YoutubeShortsAudioPivotIE,
+            YoutubeTabIE,
+            YoutubeTruncatedIDIE,
+            YoutubeTruncatedURLIE,
+            YoutubeYtBeIE,
+        )
+
+        ydl = ydl_cls(options, auto_init=False)
+        for ie_cls in (
+            YoutubeIE,
+            YoutubeYtBeIE,
+            YoutubePlaylistIE,
+            YoutubeTabIE,
+            YoutubeConsentRedirectIE,
+            YoutubeClipIE,
+            YoutubeMusicSearchURLIE,
+            YoutubeSearchURLIE,
+            YoutubeShortsAudioPivotIE,
+            YoutubeTruncatedIDIE,
+            YoutubeTruncatedURLIE,
+        ):
+            ydl.add_info_extractor(ie_cls())
+        return ydl
+    if "soundcloud.com" in netloc:
+        from yt_dlp.extractor.soundcloud import (
+            SoundcloudEmbedIE,
+            SoundcloudIE,
+            SoundcloudPlaylistIE,
+            SoundcloudSetIE,
+            SoundcloudTrackStationIE,
+            SoundcloudUserIE,
+            SoundcloudUserPermalinkIE,
+        )
+
+        ydl = ydl_cls(options, auto_init=False)
+        for ie_cls in (
+            SoundcloudIE,
+            SoundcloudSetIE,
+            SoundcloudPlaylistIE,
+            SoundcloudUserIE,
+            SoundcloudUserPermalinkIE,
+            SoundcloudTrackStationIE,
+            SoundcloudEmbedIE,
+        ):
+            ydl.add_info_extractor(ie_cls())
+        return ydl
+    return ydl_cls(options)
 
 
 YDL_BASE_OPTIONS: dict[str, Any] = {
@@ -254,7 +343,7 @@ class SearchService:
         return await loop.run_in_executor(None, partial(self._extract_search, url, source))
 
     def _extract_search(self, url: str, source: str) -> list[Track]:
-        with YoutubeDL(YDL_BASE_OPTIONS) as ydl:
+        with _create_ydl(YDL_BASE_OPTIONS, url) as ydl:
             data = ydl.extract_info(url, download=False)
 
         entries = data.get("entries") or []
@@ -282,7 +371,7 @@ class SearchService:
 
     def _extract_direct_url(self, url: str) -> list[Track]:
         opts = dict(YDL_BASE_OPTIONS)
-        with YoutubeDL(opts) as ydl:
+        with _create_ydl(opts, url) as ydl:
             data = ydl.extract_info(url, download=False)
         if not data:
             return []
@@ -336,6 +425,7 @@ class AudioStream:
     headers: dict[str, str] = field(default_factory=dict)
     extracted_at: float = field(default_factory=time.time)
     expires_at: float | None = None
+    duration: float | None = None
 
     def is_expired(self, buffer_seconds: float = 60.0) -> bool:
         now = time.time()
@@ -348,21 +438,29 @@ class AudioStream:
 class StreamExtractor:
     def __init__(self) -> None:
         self._stream_cache: dict[str, AudioStream] = {}
+        self._cache_lock = threading.RLock()
 
     def get_cached_stream(self, webpage_url: str) -> AudioStream | None:
         """Return non-expired cached stream if available."""
-        if webpage_url in self._stream_cache:
-            stream = self._stream_cache[webpage_url]
-            if not stream.is_expired():
-                return stream
-            self._stream_cache.pop(webpage_url, None)
-        return None
+        with self._cache_lock:
+            if webpage_url in self._stream_cache:
+                stream = self._stream_cache[webpage_url]
+                if not stream.is_expired():
+                    return stream
+                self._stream_cache.pop(webpage_url, None)
+            return None
 
     def cache_stream(self, webpage_url: str, stream: AudioStream) -> None:
-        self._stream_cache[webpage_url] = stream
+        with self._cache_lock:
+            self._stream_cache[webpage_url] = stream
+
+    def invalidate_stream(self, webpage_url: str) -> None:
+        with self._cache_lock:
+            self._stream_cache.pop(webpage_url, None)
 
     def clear_cache(self) -> None:
-        self._stream_cache.clear()
+        with self._cache_lock:
+            self._stream_cache.clear()
 
     async def get_audio_stream(self, webpage_url: str) -> AudioStream:
         # Fast path 1: local downloaded files bypass scraping completely (0ms)
@@ -382,7 +480,7 @@ class StreamExtractor:
 
         loop = asyncio.get_running_loop()
         stream = await loop.run_in_executor(None, partial(self._extract_audio_stream, webpage_url))
-        self._stream_cache[webpage_url] = stream
+        self.cache_stream(webpage_url, stream)
         return stream
 
     async def get_audio_stream_url(self, webpage_url: str) -> str:
@@ -396,7 +494,7 @@ class StreamExtractor:
             "format": "bestaudio[ext=m4a]/bestaudio[acodec^=opus]/bestaudio/best",
             "playlist_items": "1",
         }
-        with YoutubeDL(options) as ydl:
+        with _create_ydl(options, webpage_url) as ydl:
             info = ydl.extract_info(webpage_url, download=False)
         stream_url = info.get("url")
         if not stream_url:
@@ -412,5 +510,7 @@ class StreamExtractor:
         except Exception as exc:
             logger.debug("Could not parse expire timestamp from stream url: %s", exc)
 
-        return AudioStream(url=stream_url, headers=headers, expires_at=expires_at)
+        info_dur = info.get("duration")
+        dur_val = float(info_dur) if info_dur is not None else None
+        return AudioStream(url=stream_url, headers=headers, expires_at=expires_at, duration=dur_val)
 

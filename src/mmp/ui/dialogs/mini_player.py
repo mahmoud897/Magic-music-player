@@ -67,7 +67,7 @@ class MiniPlayerWindow(ctk.CTkToplevel):
         self.title_label = ctk.CTkLabel(
             info,
             text="Nothing playing",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=self.app._font(12, weight="bold"),
             anchor="w",
             text_color=self.app.palette.text,
         )
@@ -76,7 +76,7 @@ class MiniPlayerWindow(ctk.CTkToplevel):
         self.artist_label = ctk.CTkLabel(
             info,
             text="MMP Floating Player",
-            font=ctk.CTkFont(size=10),
+            font=self.app._font(10),
             anchor="w",
             text_color=self.app.palette.muted,
         )

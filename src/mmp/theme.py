@@ -156,6 +156,7 @@ class IconSheet:
     def __init__(self) -> None:
         self.family: str | None = None
         self._fonts: dict[int, ctk.CTkFont] = {}
+        self._tk_fonts: dict[tuple[int, float], tuple[str, int]] = {}
         try:
             import tkinter.font as tkfont
 
@@ -176,6 +177,15 @@ class IconSheet:
             self._fonts[size] = ctk.CTkFont(family=self.family or "Segoe UI", size=size)
         return self._fonts[size]
 
+    def tk_font(self, size: int, scaling: float = 1.0) -> tuple[str, int]:
+        key = (int(size), round(float(scaling), 3))
+        cached = self._tk_fonts.get(key)
+        if cached is None:
+            family = self.family or ctk.ThemeManager.theme["CTkFont"]["family"]
+            cached = (family, -abs(round(key[0] * key[1])))
+            self._tk_fonts[key] = cached
+        return cached
+
     def glyph(self, name: str) -> str:
         if self.family is not None:
             return GLYPHS.get(name, "")
@@ -183,4 +193,31 @@ class IconSheet:
 
 
 def apply_appearance(appearance: str) -> None:
-    ctk.set_appearance_mode("dark" if appearance != "light" else "light")
+    target = "Dark" if appearance != "light" else "Light"
+    if ctk.get_appearance_mode() != target:
+        ctk.set_appearance_mode(target.lower())
+
+
+class FontCache:
+    """Caches CTkFont instances and scaled Tk font tuples to avoid font-handle bloat."""
+
+    def __init__(self) -> None:
+        self._fonts: dict[tuple[int, str], ctk.CTkFont] = {}
+        self._tk_fonts: dict[tuple[int, str, float], tuple[str, int, str]] = {}
+
+    def get(self, size: int, weight: str = "normal") -> ctk.CTkFont:
+        key = (int(size), weight)
+        font = self._fonts.get(key)
+        if font is None:
+            font = ctk.CTkFont(size=key[0], weight=weight)
+            self._fonts[key] = font
+        return font
+
+    def tk_font(self, size: int, weight: str = "normal", scaling: float = 1.0) -> tuple[str, int, str]:
+        key = (int(size), weight, round(float(scaling), 3))
+        cached = self._tk_fonts.get(key)
+        if cached is None:
+            family = ctk.ThemeManager.theme["CTkFont"]["family"]
+            cached = (family, -abs(round(key[0] * key[2])), weight)
+            self._tk_fonts[key] = cached
+        return cached

@@ -140,10 +140,12 @@ class TrackListRenderer:
             return
         self._clear_empty()
         self._empty_message = message
+        font_fn = getattr(self.app, "_font", None)
+        font = font_fn(13) if callable(font_fn) else ctk.CTkFont(size=13)
         self._empty_label = ctk.CTkLabel(
             self.frame,
             text=message,
-            font=ctk.CTkFont(size=13),
+            font=font,
             text_color=self.app.palette.muted,
             justify="center",
         )

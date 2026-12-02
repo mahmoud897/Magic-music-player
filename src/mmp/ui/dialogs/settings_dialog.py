@@ -67,11 +67,17 @@ class SettingsDialog:
         quality_var = tk.StringVar(value=str(app.config_model.audio_quality_kbps))
         norm_var = tk.BooleanVar(value=bool(getattr(app.config_model, "volume_normalization", False)))
         stream_cache_var = tk.BooleanVar(value=bool(getattr(app.config_model, "enable_stream_cache", True)))
+        cache_limit_var = tk.StringVar(value=f"{int(getattr(app.config_model, 'cache_max_mb', 1024))} MB")
         quick_play_var = tk.BooleanVar(value=bool(getattr(app.config_model, "quick_play_on_enter", False)))
         suggestions_var = tk.BooleanVar(value=bool(getattr(app.config_model, "search_suggestions", True)))
         karaoke_var = tk.BooleanVar(value=bool(getattr(app.config_model, "auto_karaoke_scroll", True)))
 
-        section_font = ctk.CTkFont(size=14, weight="bold")
+        section_font = app._font(14, weight="bold")
+        font_12 = app._font(12)
+        font_11 = app._font(11)
+        font_10 = app._font(10)
+        font_13_bold = app._font(13, weight="bold")
+        font_13 = app._font(13)
 
         # ---------------- 1. Appearance section ----------------
         lbl_app = register_themed(
@@ -256,7 +262,7 @@ class SettingsDialog:
             ctk.CTkLabel(
                 cache_action_frame,
                 text=f"Cache storage: {cache_size_mb:.1f} MB",
-                font=ctk.CTkFont(size=12),
+                font=font_12,
                 text_color=app.palette.muted,
             ),
             text_color="muted",
@@ -275,7 +281,7 @@ class SettingsDialog:
                 width=86,
                 height=26,
                 corner_radius=13,
-                font=ctk.CTkFont(size=11),
+                font=font_11,
                 fg_color=app.palette.idle,
                 hover_color=app.palette.idle_hover,
                 text_color=app.palette.text,
@@ -285,7 +291,37 @@ class SettingsDialog:
             hover_color="idle_hover",
             text_color="text",
         )
-        btn_clear_cache.pack(side="left")
+        btn_clear_cache.pack(side="left", padx=(0, 12))
+
+        lbl_cache_limit = register_themed(
+            ctk.CTkLabel(
+                cache_action_frame,
+                text="Limit:",
+                font=font_12,
+                text_color=app.palette.muted,
+            ),
+            text_color="muted",
+        )
+        lbl_cache_limit.pack(side="left", padx=(0, 6))
+
+        cache_limit_menu = register_themed(
+            ctk.CTkOptionMenu(
+                cache_action_frame,
+                values=["256 MB", "512 MB", "1024 MB", "2048 MB", "4096 MB"],
+                variable=cache_limit_var,
+                width=110,
+                height=26,
+                fg_color=app.palette.idle,
+                button_color=app.palette.accent,
+                button_hover_color=app.palette.accent_hover,
+                text_color=app.palette.text,
+            ),
+            fg_color="idle",
+            button_color="accent",
+            button_hover_color="accent_hover",
+            text_color="text",
+        )
+        cache_limit_menu.pack(side="left")
 
         quick_play_switch = register_themed(
             ctk.CTkSwitch(
@@ -442,7 +478,7 @@ class SettingsDialog:
             slider.set(app.active_eq_gains[band_index] if band_index < len(app.active_eq_gains) else 0.0)
             slider.grid(row=0, column=0)
             lbl_f = register_themed(
-                ctk.CTkLabel(band, text=freq_label, font=ctk.CTkFont(size=10), text_color=app.palette.muted),
+                ctk.CTkLabel(band, text=freq_label, font=font_10, text_color=app.palette.muted),
                 text_color="muted",
             )
             lbl_f.grid(row=1, column=0, pady=(4, 0))
@@ -458,11 +494,17 @@ class SettingsDialog:
             app.config_model.audio_quality_kbps = int(quality_var.get())
             app.config_model.volume_normalization = bool(norm_var.get())
             app.config_model.enable_stream_cache = bool(stream_cache_var.get())
+            try:
+                app.config_model.cache_max_mb = int(cache_limit_var.get().split()[0])
+            except (TypeError, ValueError):
+                pass
             app.config_model.quick_play_on_enter = bool(quick_play_var.get())
             app.config_model.search_suggestions = bool(suggestions_var.get())
             app.config_model.auto_karaoke_scroll = bool(karaoke_var.get())
             app.config_model.save()
             app.config_model.ensure_download_dir()
+            app.cache_manager.max_size_bytes = app.config_model.cache_max_mb * 1024 * 1024
+            app.cache_manager.evict_if_needed()
             app.downloads_view.invalidate()
             app.player.set_volume_normalization(app.config_model.volume_normalization)
 
@@ -481,7 +523,7 @@ class SettingsDialog:
                 width=96,
                 height=36,
                 corner_radius=18,
-                font=ctk.CTkFont(size=13, weight="bold"),
+                font=font_13_bold,
                 fg_color=app.palette.accent,
                 hover_color=app.palette.accent_hover,
                 text_color="#ffffff",
@@ -499,7 +541,7 @@ class SettingsDialog:
                 width=96,
                 height=36,
                 corner_radius=18,
-                font=ctk.CTkFont(size=13),
+                font=font_13,
                 fg_color=app.palette.idle,
                 hover_color=app.palette.idle_hover,
                 text_color=app.palette.text,

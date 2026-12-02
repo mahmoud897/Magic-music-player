@@ -34,11 +34,21 @@ class LyricsView:
         head = ctk.CTkFrame(self.parent, fg_color="transparent")
         head.grid(row=0, column=0, sticky="ew", padx=22, pady=(18, 6))
 
-        title_label = ctk.CTkLabel(head, text="Lyrics", font=ctk.CTkFont(size=20, weight="bold"))
+        title_label = ctk.CTkLabel(
+            head,
+            text="Lyrics",
+            font=self._font(20, weight="bold"),
+            text_color=self.app.palette.text,
+        )
         title_label.pack(side="left")
         self.app._themed(title_label, text_color="text")
 
-        self.track_info_label = ctk.CTkLabel(head, text="", font=ctk.CTkFont(size=12))
+        self.track_info_label = ctk.CTkLabel(
+            head,
+            text="",
+            font=self._font(12),
+            text_color=self.app.palette.muted,
+        )
         self.app._themed(self.track_info_label, text_color="muted")
         self.track_info_label.pack(side="left", padx=(12, 0))
 
@@ -73,6 +83,19 @@ class LyricsView:
             lambda future, tid=track.id: self.app.dispatch(lambda: self._on_lyrics_loaded(tid, future)),
         )
 
+    def _font(self, size: int, weight: str = "normal") -> ctk.CTkFont:
+        font_fn = getattr(self.app, "_font", None)
+        if callable(font_fn):
+            return font_fn(size, weight)
+        cache = getattr(self, "_local_fonts", None)
+        if cache is None:
+            cache = {}
+            self._local_fonts = cache
+        key = (int(size), weight)
+        if key not in cache:
+            cache[key] = ctk.CTkFont(size=key[0], weight=weight)
+        return cache[key]
+
     def _show_empty(self, message: str) -> None:
         if self._view_state == "empty" and self._empty_message == message:
             return
@@ -82,7 +105,7 @@ class LyricsView:
         ctk.CTkLabel(
             self.lyrics_frame,
             text=message,
-            font=ctk.CTkFont(size=14),
+            font=self._font(14),
             text_color=self.app.palette.muted,
             justify="center",
         ).pack(pady=80)
@@ -98,7 +121,7 @@ class LyricsView:
         ctk.CTkLabel(
             self.lyrics_frame,
             text="Searching synchronized lyrics...",
-            font=ctk.CTkFont(size=13),
+            font=self._font(13),
             text_color=self.app.palette.muted,
         ).pack(pady=80)
         self._view_state = "loading"
@@ -140,7 +163,7 @@ class LyricsView:
                     self.lyrics_frame,
                     text=display_text(text),
                     anchor="center",
-                    font=ctk.CTkFont(size=15),
+                    font=self._font(15),
                     fg_color="transparent",
                     hover_color=self.app.palette.hover,
                     text_color=self.app.palette.muted,
@@ -158,11 +181,30 @@ class LyricsView:
             ctk.CTkLabel(
                 self.lyrics_frame,
                 text=display_text(lyrics.plain),
-                font=ctk.CTkFont(size=14),
+                font=self._font(14),
                 text_color=self.app.palette.text,
                 justify="center",
             ).pack(padx=20, pady=20)
             self._view_state = "plain"
+
+    def retheme(self) -> None:
+        pal = self.app.palette
+        for idx, (btn, _ts) in enumerate(self.line_widgets):
+            try:
+                if not btn.winfo_exists():
+                    continue
+                if idx == self.active_line_index:
+                    btn.configure(text_color=pal.accent, fg_color=pal.accent_subtle, hover_color=pal.hover)
+                else:
+                    btn.configure(text_color=pal.muted, hover_color=pal.hover)
+            except Exception:
+                continue
+        if self._view_state in ("empty", "plain"):
+            for child in self.lyrics_frame.winfo_children():
+                try:
+                    child.configure(text_color=pal.text if self._view_state == "plain" else pal.muted)
+                except Exception:
+                    pass
 
     def _on_line_click(self, timestamp: float) -> None:
         self.app.player.seek_absolute(timestamp)
@@ -182,7 +224,7 @@ class LyricsView:
             try:
                 if old_btn.winfo_exists():
                     old_btn.configure(
-                        font=ctk.CTkFont(size=15),
+                        font=self._font(15),
                         text_color=self.app.palette.muted,
                         fg_color="transparent",
                     )
@@ -196,7 +238,7 @@ class LyricsView:
             try:
                 if new_btn.winfo_exists():
                     new_btn.configure(
-                        font=ctk.CTkFont(size=17, weight="bold"),
+                        font=self._font(17, weight="bold"),
                         text_color=self.app.palette.accent,
                         fg_color=self.app.palette.accent_subtle,
                     )

@@ -87,6 +87,9 @@ def e2e_env(tmp_path: Path):
         app._on_close()
     except Exception:
         pass
+    import gc
+
+    gc.collect()
     time.sleep(0.15)
     if old_env is not None:
         os.environ["MMP_CONFIG_DIR"] = old_env
@@ -453,7 +456,7 @@ def test_e2e_downloads_workflow_and_offline_library(e2e_env) -> None:
     download_dir = e2e_env["download_dir"]
     sample_path = e2e_env["samples"][0]
 
-    track = Track(id="dl_track_1", title="Offline Hit", artist="Studio Artist", duration=3, source="YT", webpage_url="http://dl1")
+    track = Track(id="dl_track_1", title="Offline Hit", artist="Studio Artist", duration=30, source="YT", webpage_url="http://dl1")
 
     # Put audio in cache so download manager uses fast-path conversion
     app.cache_manager.put_file(track.id, sample_path)
@@ -540,13 +543,14 @@ def test_e2e_theming_and_live_color_switching(e2e_env) -> None:
     assert app.appearance == "dark"
 
     # Accent color change
-    accents = ["Emerald", "Crimson", "Amber", "Purple", "Refined Blue"]
-    for accent in accents:
+    from mmp.theme import ACCENT_DEFS
+
+    for accent in ("Violet", "Teal", "Amber", "Refined Blue"):
         app.accent_name = accent
         app.library.set_setting("accent", accent)
         app._apply_theme()
         _pump(app)
-        assert app.palette.accent is not None
+        assert app.palette.accent == ACCENT_DEFS[accent]["base"]
 
 
 def test_e2e_mini_player_window(e2e_env) -> None:
@@ -694,7 +698,7 @@ def test_e2e_audio_cache_and_prefetch_lifecycle(e2e_env) -> None:
     app.queue.add(t_next)
 
     with patch.object(app.stream_extractor, "get_cached_stream", return_value=None), \
-         patch.object(app.worker, "submit") as mock_submit:
+         patch.object(app.worker, "submit", side_effect=lambda coro, cb=None: coro.close()) as mock_submit:
         app.prefetch_manager.check_prefetch()
         mock_submit.assert_called_once()
 
@@ -794,11 +798,11 @@ def test_e2e_right_click_context_menu_and_play_next(e2e_env) -> None:
     assert "Delete File" in dl_labels
 
     with patch("subprocess.Popen") as mock_popen:
-        test_path = str(e2e_env["download_dir"] / "test_local.mp3")
+        test_path = str((e2e_env["download_dir"] / "test_local.mp3").resolve())
         app._show_in_explorer(test_path)
         mock_popen.assert_called_once()
         cmd = mock_popen.call_args[0][0]
-        assert 'explorer /select,"' in cmd
+        assert cmd == ["explorer", "/select,", test_path]
 
     # Test Delete File
     target = e2e_env["download_dir"] / "test_local.mp3"
@@ -930,7 +934,7 @@ def test_e2e_session_restore(e2e_env) -> None:
     # Resuming playback on restored session triggers playback cleanly
     with patch.object(app2, "_begin_playback") as mock_play:
         app2._toggle_pause()
-        mock_play.assert_called_once_with(app2.current_track)
+        mock_play.assert_called_once_with(app2.current_track, is_retry=True)
 
     app2._on_close()
 

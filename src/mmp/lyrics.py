@@ -5,6 +5,7 @@ import json
 import re
 import urllib.parse
 import urllib.request
+from collections import OrderedDict
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
@@ -79,12 +80,14 @@ def parse_lrc(lrc_text: str) -> list[LyricLine]:
 class LyricsService:
     """Fetches real-time synchronized karaoke lyrics from LRCLIB."""
 
-    def __init__(self) -> None:
-        self._cache: dict[str, LyricsData] = {}
+    def __init__(self, max_cache_size: int = 64) -> None:
+        self.max_cache_size = max(1, max_cache_size)
+        self._cache: OrderedDict[str, LyricsData] = OrderedDict()
         self._inflight: dict[str, asyncio.Task[LyricsData]] = {}
 
     async def get_lyrics(self, track: Track) -> LyricsData:
         if track.id in self._cache:
+            self._cache.move_to_end(track.id)
             return self._cache[track.id]
 
         task = self._inflight.get(track.id)
@@ -98,6 +101,9 @@ class LyricsService:
         loop = asyncio.get_running_loop()
         data = await loop.run_in_executor(None, partial(self._fetch_sync, track))
         self._cache[track.id] = data
+        self._cache.move_to_end(track.id)
+        while len(self._cache) > self.max_cache_size:
+            self._cache.popitem(last=False)
         return data
 
     def _clear_inflight(self, track_id: str, completed: asyncio.Task[LyricsData]) -> None:

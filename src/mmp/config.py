@@ -36,6 +36,7 @@ class AppConfig:
     audio_quality_kbps: int = 192
     volume_normalization: bool = False
     enable_stream_cache: bool = True
+    cache_max_mb: int = 1024
     quick_play_on_enter: bool = False
     search_suggestions: bool = True
     auto_karaoke_scroll: bool = True
@@ -57,12 +58,18 @@ class AppConfig:
         if ("pytest" in str(raw_download_dir) or not raw_download_dir.exists()) and default_dir.exists():
             raw_download_dir = default_dir
 
+        try:
+            cache_mb = max(128, min(10240, int(data.get("cache_max_mb", 1024))))
+        except (TypeError, ValueError):
+            cache_mb = 1024
+
         return cls(
             download_dir=raw_download_dir,
             audio_format=data.get("audio_format", "mp3"),
             audio_quality_kbps=int(data.get("audio_quality_kbps", 192)),
             volume_normalization=bool(data.get("volume_normalization", False)),
             enable_stream_cache=bool(data.get("enable_stream_cache", True)),
+            cache_max_mb=cache_mb,
             quick_play_on_enter=bool(data.get("quick_play_on_enter", False)),
             search_suggestions=bool(data.get("search_suggestions", True)),
             auto_karaoke_scroll=bool(data.get("auto_karaoke_scroll", True)),
@@ -76,6 +83,7 @@ class AppConfig:
             "audio_quality_kbps": self.audio_quality_kbps,
             "volume_normalization": self.volume_normalization,
             "enable_stream_cache": self.enable_stream_cache,
+            "cache_max_mb": self.cache_max_mb,
             "quick_play_on_enter": self.quick_play_on_enter,
             "search_suggestions": self.search_suggestions,
             "auto_karaoke_scroll": self.auto_karaoke_scroll,

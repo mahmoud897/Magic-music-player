@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import re
+import struct
 import subprocess
 import sys
+import threading
+import wave
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
-
-from yt_dlp import YoutubeDL
+from typing import TYPE_CHECKING, Any, Callable
 
 from .async_bridge import AsyncWorker
 from .config import PROJECT_ROOT
@@ -20,6 +22,19 @@ if TYPE_CHECKING:
     from .cache_manager import AudioCacheManager
 
 logger = get_logger("downloader")
+
+# Lazy-loaded so startup skips yt-dlp import; tests still patch `mmp.downloader.YoutubeDL`.
+YoutubeDL: Any = None
+_ydl_import_lock = threading.Lock()
+
+
+def _get_ydl_class():
+    if YoutubeDL is not None:
+        return YoutubeDL
+    with _ydl_import_lock:
+        from yt_dlp.YoutubeDL import YoutubeDL as _YoutubeDL
+
+        return _YoutubeDL
 
 ProgressCallback = Callable[["DownloadProgress"], None]
 
@@ -53,6 +68,153 @@ class DownloadTask:
     error: str | None = None
 
 
+class DownloadCancelledError(Exception):
+    """Raised internally when a download task is cancelled by the user."""
+
+
+def build_track_stem(track: Track) -> str:
+    """Build a deterministic, filesystem-safe filename stem for a Track."""
+    safe_title = "".join(c for c in track.title if c.isalnum() or c in " ._- ()[]").strip() or "track"
+    safe_id = "".join(c for c in track.id if c.isalnum() or c in "._-").strip() or "id"
+    return f"{safe_title[:140]} [{safe_id[:48]}]"
+
+
+def _probe_wav_duration(path: Path) -> float | None:
+    try:
+        with wave.open(str(path), "rb") as wf:
+            rate = wf.getframerate()
+            if rate > 0:
+                return wf.getnframes() / float(rate)
+    except Exception:
+        pass
+    return None
+
+
+def _probe_flac_duration(path: Path) -> float | None:
+    try:
+        with open(path, "rb") as f:
+            header = f.read(42)
+        if len(header) >= 42 and header[:4] == b"fLaC" and (header[4] & 0x7F) == 0:
+            # STREAMINFO bytes 10..17 contain 20-bit sample_rate, 3-bit channels-1, 5-bit bps-1, 36-bit total_samples
+            packed = struct.unpack(">Q", header[18:26])[0]
+            sample_rate = (packed >> 44) & 0xFFFFF
+            total_samples = packed & 0xFFFFFFFFF
+            if sample_rate > 0 and total_samples > 0:
+                return total_samples / float(sample_rate)
+    except Exception:
+        pass
+    return None
+
+
+def _probe_mp4_duration(path: Path) -> float | None:
+    try:
+        file_size = path.stat().st_size
+        with open(path, "rb") as f:
+            pos = 0
+            while pos + 8 <= file_size:
+                f.seek(pos)
+                hdr = f.read(8)
+                if len(hdr) < 8:
+                    break
+                size, box = struct.unpack(">I4s", hdr)
+                hdr_len = 8
+                if size == 1:
+                    ext = f.read(8)
+                    if len(ext) < 8:
+                        break
+                    size = struct.unpack(">Q", ext)[0]
+                    hdr_len = 16
+                elif size == 0:
+                    size = file_size - pos
+                if size < hdr_len:
+                    break
+                if box == b"moov":
+                    end_moov = min(file_size, pos + size)
+                    cpos = pos + hdr_len
+                    while cpos + 8 <= end_moov:
+                        f.seek(cpos)
+                        chdr = f.read(8)
+                        if len(chdr) < 8:
+                            break
+                        csize, cbox = struct.unpack(">I4s", chdr)
+                        chdr_len = 8
+                        if csize == 1:
+                            cext = f.read(8)
+                            if len(cext) < 8:
+                                break
+                            csize = struct.unpack(">Q", cext)[0]
+                            chdr_len = 16
+                        elif csize == 0:
+                            csize = end_moov - cpos
+                        if csize < chdr_len:
+                            break
+                        if cbox == b"mvhd":
+                            f.seek(cpos + chdr_len)
+                            mvhd = f.read(32)
+                            if len(mvhd) >= 20:
+                                version = mvhd[0]
+                                if version == 0:
+                                    timescale, duration = struct.unpack(">II", mvhd[12:20])
+                                    return duration / float(timescale) if timescale > 0 else None
+                                elif version == 1 and len(mvhd) >= 32:
+                                    timescale, duration = struct.unpack(">IQ", mvhd[20:32])
+                                    return duration / float(timescale) if timescale > 0 else None
+                            break
+                        cpos += csize
+                    break
+                pos += size
+    except Exception:
+        pass
+    return None
+
+
+def probe_audio_duration(file_path: Path | str, ffmpeg_bin: Path | str | None = None) -> float | None:
+    """Extract audio duration in seconds, using fast container headers before ffmpeg fallback."""
+    path = Path(file_path)
+    if not path.is_file():
+        return None
+    suffix = path.suffix.lower()
+    if suffix == ".wav":
+        dur = _probe_wav_duration(path)
+        if dur is not None:
+            return dur
+    elif suffix == ".flac":
+        dur = _probe_flac_duration(path)
+        if dur is not None:
+            return dur
+    elif suffix in (".m4a", ".mp4", ".aac"):
+        dur = _probe_mp4_duration(path)
+        if dur is not None:
+            return dur
+
+    try:
+        if ffmpeg_bin is None or ffmpeg_bin == "ffmpeg":
+            bundled = PROJECT_ROOT / "tools" / "ffmpeg" / "ffmpeg.exe"
+            if not bundled.exists() and (PROJECT_ROOT / "tools" / "ffmpeg" / "bin" / "ffmpeg.exe").exists():
+                bundled = PROJECT_ROOT / "tools" / "ffmpeg" / "bin" / "ffmpeg.exe"
+            if bundled.exists():
+                ffmpeg_bin = bundled
+            else:
+                ffmpeg_bin = "ffmpeg"
+        extra_flags = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+        res = subprocess.run(
+            [str(ffmpeg_bin), "-i", str(path)],
+            stderr=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10.0,
+            **extra_flags,
+        )
+        m = re.search(r"Duration:\s*(\d+):(\d+):(\d+\.?\d*)", res.stderr)
+        if m:
+            h, mm, s = m.groups()
+            return int(h) * 3600 + int(mm) * 60 + float(s)
+    except Exception:
+        pass
+    return None
+
+
 class DownloadService:
     def __init__(
         self,
@@ -67,17 +229,27 @@ class DownloadService:
         self.cache_manager = cache_manager
 
     async def download(
-        self, webpage_url: str, progress_callback: ProgressCallback, track: Track | None = None
+        self,
+        webpage_url: str,
+        progress_callback: ProgressCallback,
+        track: Track | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> Path:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
             None,
-            partial(self._download_sync, webpage_url, progress_callback, track),
+            partial(self._download_sync, webpage_url, progress_callback, track, cancel_event),
         )
 
     def _download_sync(
-        self, webpage_url: str, progress_callback: ProgressCallback, track: Track | None = None
+        self,
+        webpage_url: str,
+        progress_callback: ProgressCallback,
+        track: Track | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> Path:
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError("Download cancelled.")
         self.output_dir.mkdir(parents=True, exist_ok=True)
         final_path: Path | None = None
         bundled_ffmpeg = PROJECT_ROOT / "tools" / "ffmpeg"
@@ -86,40 +258,107 @@ class DownloadService:
         if (bundled_ffmpeg / "bin" / "ffmpeg.exe").exists():
             bundled_ffmpeg = bundled_ffmpeg / "bin"
 
-        # Fast path: convert directly from audio cache if track was already streamed or cached
-        if track and self.cache_manager and not track.id.startswith("local:"):
-            cached_file = self.cache_manager.get_cached_audio(track.id)
-            if cached_file and cached_file.is_file():
-                safe_title = "".join(c for c in track.title if c.isalnum() or c in " ._- ()[]").strip() or "track"
-                out_filename = f"{safe_title[:180]} [{track.id}].{self.audio_format}"
-                out_path = self.output_dir / out_filename
-                if out_path.is_file() and out_path.stat().st_size > 4096:
+        ffmpeg_bin = bundled_ffmpeg / "ffmpeg.exe"
+        ffmpeg_cmd = str(ffmpeg_bin) if ffmpeg_bin.exists() else "ffmpeg"
+
+        outtmpl = str(self.output_dir / "%(title).180B [%(id)s].%(ext)s")
+        if track:
+            stem = build_track_stem(track)
+            out_filename = f"{stem}.{self.audio_format}"
+            out_path = self.output_dir / out_filename
+            outtmpl = str(self.output_dir / f"{stem}.%(ext)s")
+            expected_dur = float(track.duration) if track.duration else 0.0
+
+            # If already downloaded, verify the file isn't truncated
+            if out_path.is_file() and out_path.stat().st_size > 4096:
+                is_valid = True
+                if expected_dur > 10.0:
+                    actual_dur = probe_audio_duration(out_path, ffmpeg_cmd)
+                    if actual_dur is None or actual_dur < (expected_dur * 0.85):
+                        logger.warning(
+                            "Existing download for %s is truncated (%.1fs < %.1fs); deleting to re-download",
+                            track.id,
+                            actual_dur or 0.0,
+                            expected_dur,
+                        )
+                        is_valid = False
+                        try:
+                            out_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                if is_valid:
                     progress_callback(DownloadProgress("completed", 100.0, "Instant", "", out_filename))
                     return out_path
 
-                progress_callback(DownloadProgress("processing", 50.0, "Cache Instant", "converting", out_filename))
-                try:
-                    ffmpeg_bin = bundled_ffmpeg / "ffmpeg.exe"
-                    ffmpeg_cmd = str(ffmpeg_bin) if ffmpeg_bin.exists() else "ffmpeg"
-                    cmd = [
-                        ffmpeg_cmd,
-                        "-y",
-                        "-i",
-                        str(cached_file),
-                        "-vn",
-                        "-b:a",
-                        f"{self.quality_kbps}k",
-                        str(out_path),
-                    ]
-                    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-                    if out_path.is_file():
-                        progress_callback(DownloadProgress("completed", 100.0, "Instant", "", out_filename))
-                        return out_path
-                except Exception as exc:
-                    logger.warning("Cache fast-path conversion failed, falling back to network: %s", exc)
+            # Fast path: convert directly from audio cache ONLY if duration is known (>10s) and verified complete
+            if self.cache_manager and not track.id.startswith("local:") and expected_dur > 10.0:
+                cached_file = self.cache_manager.get_cached_audio(track.id, expected_duration=expected_dur)
+                if cached_file and cached_file.is_file():
+                    cached_dur = probe_audio_duration(cached_file, ffmpeg_cmd)
+                    if cached_dur is not None and cached_dur >= (expected_dur * 0.85):
+                        progress_callback(DownloadProgress("processing", 50.0, "Cache Instant", "converting", out_filename))
+                        try:
+                            cmd = [
+                                ffmpeg_cmd,
+                                "-y",
+                                "-i",
+                                str(cached_file),
+                                "-vn",
+                                "-b:a",
+                                f"{self.quality_kbps}k",
+                                str(out_path),
+                            ]
+                            extra_flags = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+                            subprocess.run(
+                                cmd,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                check=True,
+                                **extra_flags,
+                            )
+                            if cancel_event is not None and cancel_event.is_set():
+                                try:
+                                    out_path.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                                raise DownloadCancelledError("Download cancelled.")
+                            if out_path.is_file():
+                                out_dur = probe_audio_duration(out_path, ffmpeg_cmd)
+                                if out_dur is not None and out_dur >= (expected_dur * 0.85):
+                                    progress_callback(DownloadProgress("completed", 100.0, "Instant", "", out_filename))
+                                    return out_path
+                                else:
+                                    logger.warning(
+                                        "Cache-converted file truncated (%.1fs < %.1fs), falling back to network: %s",
+                                        out_dur or 0.0,
+                                        expected_dur,
+                                        out_filename,
+                                    )
+                                    try:
+                                        out_path.unlink(missing_ok=True)
+                                    except OSError:
+                                        pass
+                        except DownloadCancelledError:
+                            raise
+                        except Exception as exc:
+                            try:
+                                out_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                            logger.warning("Cache fast-path conversion failed, falling back to network: %s", exc)
+                    else:
+                        logger.warning(
+                            "Cached audio for %s failed duration verification (%.1fs < %.1fs); bypassing cache",
+                            track.id,
+                            cached_dur or 0.0,
+                            expected_dur,
+                        )
+                        self.cache_manager.remove_cached_audio(track.id)
 
         def hook(data: dict) -> None:
             nonlocal final_path
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadCancelledError("Download cancelled.")
             filename = data.get("filename") or ""
             if data.get("status") == "finished":
                 final_path = Path(filename)
@@ -145,8 +384,10 @@ class DownloadService:
             "quiet": True,
             "no_warnings": True,
             "format": "bestaudio[ext=m4a]/bestaudio[acodec^=opus]/bestaudio/best",
-            "outtmpl": str(self.output_dir / "%(title).180B [%(id)s].%(ext)s"),
+            "outtmpl": outtmpl,
             "noplaylist": True,
+            "retries": 10,
+            "fragment_retries": 10,
             "progress_hooks": [hook],
             "postprocessors": [
                 {
@@ -160,8 +401,20 @@ class DownloadService:
         if (bundled_ffmpeg / "ffmpeg.exe").exists():
             options["ffmpeg_location"] = str(bundled_ffmpeg)
 
-        with YoutubeDL(options) as ydl:
-            info = ydl.extract_info(webpage_url, download=True)
+        ydl_cls = _get_ydl_class()
+        with ydl_cls(options) as ydl:
+            info = ydl.extract_info(webpage_url, download=True) or {}
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError("Download cancelled.")
+
+        extracted_dur = info.get("duration")
+        if extracted_dur and float(extracted_dur) > 0:
+            expected_dur = float(extracted_dur)
+        elif track and track.duration and float(track.duration) > 0:
+            expected_dur = float(track.duration)
+        else:
+            expected_dur = 0.0
 
         requested = info.get("requested_downloads") or []
         res_file: Path | None = None
@@ -171,6 +424,22 @@ class DownloadService:
             res_file = final_path.with_suffix(f".{self.audio_format}")
 
         if res_file and res_file.is_file():
+            if expected_dur > 10.0:
+                final_dur = probe_audio_duration(res_file, ffmpeg_cmd)
+                if final_dur is not None and final_dur < (expected_dur * 0.85):
+                    logger.warning(
+                        "Downloaded file for %s is truncated (%.1fs < %.1fs)",
+                        getattr(track, "id", webpage_url),
+                        final_dur,
+                        expected_dur,
+                    )
+                    try:
+                        res_file.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise RuntimeError(
+                        f"Downloaded audio file appears truncated ({final_dur:.1f}s < expected {expected_dur:.1f}s)"
+                    )
             if track and self.cache_manager and not track.id.startswith("local:"):
                 try:
                     self.cache_manager.put_file(track.id, res_file)
@@ -210,98 +479,168 @@ class DownloadManager:
         self._service_factory = service_factory
         self._worker = worker
         self._max_concurrent = max(1, max_concurrent)
+        self._lock = threading.RLock()
         self._queue: list[DownloadTask] = []
         self._active: dict[str, DownloadTask] = {}
         self._completed: list[DownloadTask] = []
+        self._cancel_events: dict[str, threading.Event] = {}
         self._listeners: list[Callable[[DownloadTask], None]] = []
 
     def add_listener(self, listener: Callable[[DownloadTask], None]) -> None:
-        if listener not in self._listeners:
-            self._listeners.append(listener)
+        with self._lock:
+            if listener not in self._listeners:
+                self._listeners.append(listener)
 
     def remove_listener(self, listener: Callable[[DownloadTask], None]) -> None:
-        if listener in self._listeners:
-            self._listeners.remove(listener)
+        with self._lock:
+            if listener in self._listeners:
+                self._listeners.remove(listener)
 
     def _notify(self, task: DownloadTask) -> None:
-        for listener in list(self._listeners):
+        with self._lock:
+            listeners = list(self._listeners)
+        for listener in listeners:
             try:
                 listener(task)
             except Exception as exc:
                 logger.warning("Error notifying download listener: %s", exc)
 
     def enqueue(self, track: Track) -> DownloadTask:
-        # Check if already queued or active
-        for task in self._queue:
-            if task.track.id == track.id:
-                return task
-        if track.id in self._active:
-            return self._active[track.id]
+        with self._lock:
+            for task in self._queue:
+                if task.track.id == track.id:
+                    return task
+            if track.id in self._active:
+                return self._active[track.id]
+            self._completed = [t for t in self._completed if t.track.id != track.id]
 
-        task = DownloadTask(track=track, status=DownloadStatus.QUEUED)
-        self._queue.append(task)
-        logger.info("Enqueued download for track %s (%s)", track.id, track.title)
+            task = DownloadTask(track=track, status=DownloadStatus.QUEUED)
+            self._queue.append(task)
+            logger.info("Enqueued download for track %s (%s)", track.id, track.title)
         self._notify(task)
         self._process_queue()
         return task
 
+    def cancel(self, track_id: str) -> bool:
+        """Cancel a queued or active download by track_id."""
+        with self._lock:
+            for idx, task in enumerate(self._queue):
+                if task.track.id == track_id:
+                    self._queue.pop(idx)
+                    task.status = DownloadStatus.CANCELLED
+                    task.error = "Cancelled by user"
+                    self._completed.append(task)
+                    target_task = task
+                    break
+            else:
+                target_task = None
+                if track_id in self._active:
+                    ev = self._cancel_events.get(track_id)
+                    if ev is not None:
+                        ev.set()
+                    return True
+                return False
+        self._notify(target_task)
+        return True
+
+    def retry(self, track_id: str) -> DownloadTask | None:
+        """Retry a failed or cancelled download task."""
+        with self._lock:
+            for task in self._completed:
+                if task.track.id == track_id and task.status in (
+                    DownloadStatus.FAILED,
+                    DownloadStatus.CANCELLED,
+                ):
+                    track = task.track
+                    break
+            else:
+                return None
+        return self.enqueue(track)
+
+    def clear_finished(self) -> None:
+        """Clear completed/failed/cancelled history from manager."""
+        with self._lock:
+            self._completed.clear()
+
     def get_task(self, track_id: str) -> DownloadTask | None:
-        if track_id in self._active:
-            return self._active[track_id]
-        for task in self._queue:
-            if task.track.id == track_id:
-                return task
-        for task in self._completed:
-            if task.track.id == track_id:
-                return task
-        return None
+        with self._lock:
+            if track_id in self._active:
+                return self._active[track_id]
+            for task in self._queue:
+                if task.track.id == track_id:
+                    return task
+            for task in self._completed:
+                if task.track.id == track_id:
+                    return task
+            return None
 
     def all_tasks(self) -> list[DownloadTask]:
-        return list(self._active.values()) + list(self._queue) + list(self._completed)
+        with self._lock:
+            return list(self._active.values()) + list(self._queue) + list(self._completed)
 
     def aggregate_stats(self) -> tuple[int, int, float]:
         """Return (active_count, queued_count, overall_percent)."""
-        active_count = len(self._active)
-        queued_count = len(self._queue)
-        if not active_count:
-            return 0, queued_count, 0.0
-        total_percent = sum(t.progress.percent for t in self._active.values())
-        avg_percent = total_percent / active_count
-        return active_count, queued_count, avg_percent
+        with self._lock:
+            active_count = len(self._active)
+            queued_count = len(self._queue)
+            if not active_count:
+                return 0, queued_count, 0.0
+            total_percent = sum(t.progress.percent for t in self._active.values())
+            avg_percent = total_percent / active_count
+            return active_count, queued_count, avg_percent
 
     def _process_queue(self) -> None:
-        while len(self._active) < self._max_concurrent and self._queue:
-            task = self._queue.pop(0)
-            task.status = DownloadStatus.DOWNLOADING
-            self._active[task.track.id] = task
+        to_start: list[DownloadTask] = []
+        with self._lock:
+            while len(self._active) < self._max_concurrent and self._queue:
+                task = self._queue.pop(0)
+                task.status = DownloadStatus.DOWNLOADING
+                self._active[task.track.id] = task
+                self._cancel_events[task.track.id] = threading.Event()
+                to_start.append(task)
+        for task in to_start:
             self._start_download(task)
 
     def _start_download(self, task: DownloadTask) -> None:
         logger.info("Starting download for track %s (%s)", task.track.id, task.track.title)
         service = self._service_factory()
+        with self._lock:
+            cancel_event = self._cancel_events.get(task.track.id)
 
         def on_progress(progress: DownloadProgress) -> None:
-            task.progress = progress
-            if progress.status == "processing":
-                task.status = DownloadStatus.PROCESSING
-            else:
-                task.status = DownloadStatus.DOWNLOADING
+            with self._lock:
+                task.progress = progress
+                if progress.status == "processing":
+                    task.status = DownloadStatus.PROCESSING
+                else:
+                    task.status = DownloadStatus.DOWNLOADING
             self._notify(task)
 
         def on_complete(future) -> None:
             try:
                 path = future.result()
-                task.status = DownloadStatus.COMPLETED
-                task.result_path = path
-                task.progress = DownloadProgress("completed", 100.0, "", "", path.name)
+                if cancel_event is not None and cancel_event.is_set():
+                    raise DownloadCancelledError("Download cancelled.")
+                with self._lock:
+                    task.status = DownloadStatus.COMPLETED
+                    task.result_path = path
+                    task.progress = DownloadProgress("completed", 100.0, "", "", path.name)
                 logger.info("Download completed: %s", path)
+            except DownloadCancelledError:
+                with self._lock:
+                    task.status = DownloadStatus.CANCELLED
+                    task.error = "Cancelled by user"
+                logger.info("Download cancelled: %s", task.track.title)
             except Exception as exc:
-                task.status = DownloadStatus.FAILED
-                task.error = str(exc)
+                with self._lock:
+                    task.status = DownloadStatus.FAILED
+                    task.error = str(exc)
                 logger.error("Download failed for %s: %s", task.track.title, exc)
 
-            self._active.pop(task.track.id, None)
-            self._completed.append(task)
+            with self._lock:
+                self._active.pop(task.track.id, None)
+                self._cancel_events.pop(task.track.id, None)
+                self._completed.append(task)
             self._notify(task)
             self._process_queue()
 
@@ -309,15 +648,15 @@ class DownloadManager:
 
         try:
             sig = inspect.signature(service.download)
-            accepts_track = "track" in sig.parameters or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            )
+            params = sig.parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            kwargs = {}
+            if "track" in params or has_varkw:
+                kwargs["track"] = task.track
+            if ("cancel_event" in params or has_varkw) and cancel_event is not None:
+                kwargs["cancel_event"] = cancel_event
         except Exception:
-            accepts_track = False
+            kwargs = {}
 
-        coro = (
-            service.download(task.track.webpage_url, on_progress, track=task.track)
-            if accepts_track
-            else service.download(task.track.webpage_url, on_progress)
-        )
+        coro = service.download(task.track.webpage_url, on_progress, **kwargs)
         self._worker.submit(coro, on_complete)

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-import time
 import os
 import sys
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
@@ -11,6 +12,25 @@ from .config import PROJECT_ROOT
 from .logging_config import get_logger
 
 logger = get_logger("player")
+
+def _ensure_bundled_mpv_dll() -> None:
+    """Preload bundled mpv DLL directory on Windows if present."""
+    bundled_mpv = PROJECT_ROOT / "tools" / "mpv"
+    if not bundled_mpv.exists() and hasattr(sys, "_MEIPASS"):
+        bundled_mpv = Path(sys._MEIPASS) / "tools" / "mpv"
+    if bundled_mpv.exists():
+        mpv_str = str(bundled_mpv)
+        path_val = os.environ.get("PATH", "")
+        if mpv_str not in path_val.split(os.pathsep):
+            os.environ["PATH"] = mpv_str + os.pathsep + path_val
+        if hasattr(os, "add_dll_directory"):
+            try:
+                os.add_dll_directory(mpv_str)
+            except Exception:
+                pass
+
+
+_ensure_bundled_mpv_dll()
 
 
 EQ_MIN_GAIN = -12.0
@@ -79,16 +99,7 @@ class AudioPlayer:
         on_track_end: Callable[[], None] | None = None,
         on_track_error: Callable[[str], None] | None = None,
     ) -> None:
-        bundled_mpv = PROJECT_ROOT / "tools" / "mpv"
-        if not bundled_mpv.exists() and hasattr(sys, "_MEIPASS"):
-            bundled_mpv = Path(sys._MEIPASS) / "tools" / "mpv"
-        if bundled_mpv.exists():
-            os.environ["PATH"] = str(bundled_mpv) + os.pathsep + os.environ.get("PATH", "")
-            if hasattr(os, "add_dll_directory"):
-                try:
-                    os.add_dll_directory(str(bundled_mpv))
-                except Exception:
-                    pass
+        _ensure_bundled_mpv_dll()
         try:
             import mpv
         except ImportError as exc:
@@ -104,19 +115,44 @@ class AudioPlayer:
             osc=False,
             input_default_bindings=False,
             input_vo_keyboard=False,
-            demuxer_max_bytes=64 * 1024 * 1024,
+            demuxer_max_bytes=24 * 1024 * 1024,
             demuxer_readahead_secs=45,
+            network_timeout=30,
+            stream_buffer_size=4 * 1024 * 1024,
+            demuxer_lavf_o="reconnect=1,reconnect_at_eof=1,reconnect_streamed=1,reconnect_delay_max=5",
             force_seekable=True,
         )
         self._mpv.volume = 70
         self._loop_enabled = False
         self._volume_normalization = False
         self._eq_gains: list[float] | None = None
+        self._last_af: str = ""
         self._last_seek_at = 0.0
+        self._lock = threading.RLock()
+        self._last_position: float = 0.0
+        self._last_duration: float = 0.0
+        self._expected_duration: float = 0.0
+        self._is_remote: bool = False
+        self._shutting_down: bool = False
+
         self._mpv.event_callback("end-file")(self._on_mpv_end_file)
 
     def _on_mpv_end_file(self, event: object) -> None:
         """Runs on mpv's internal thread; fires for clean end-of-file or error."""
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                if getattr(self, "_shutting_down", False):
+                    return
+                dur = self._last_duration or self._expected_duration
+                pos = self._last_position
+                is_remote = self._is_remote
+        else:
+            if getattr(self, "_shutting_down", False):
+                return
+            dur = self._last_duration or self._expected_duration
+            pos = self._last_position
+            is_remote = self._is_remote
         reason_raw = None
         error_msg = ""
         try:
@@ -145,6 +181,21 @@ class AudioPlayer:
                 is_error = "error" in s or s == "4"
 
         if is_eof:
+            # Guard: if duration is known (>10s) and REMOTE stream stopped significantly before the end (>4s early and <95%)
+            if is_remote and dur > 10.0 and pos < max(0.0, dur - 4.0) and pos < (dur * 0.95):
+                logger.warning(
+                    "Stream ended prematurely at %.1fs of %.1fs; treating as stream drop/error, not normal EOF",
+                    pos,
+                    dur,
+                )
+                callback_err = self.on_track_error
+                if callback_err is not None:
+                    try:
+                        callback_err("Stream connection dropped prematurely")
+                    except Exception as exc:
+                        logger.warning("Error in on_track_error callback: %s", exc)
+                return
+
             callback = self.on_track_end
             if callback is not None:
                 try:
@@ -165,7 +216,19 @@ class AudioPlayer:
         stream_url: str,
         http_headers: dict[str, str] | None = None,
         start_pos: float = 0.0,
+        expected_duration: float = 0.0,
+        is_local_file: bool = False,
     ) -> None:
+        with self._lock:
+            self._is_local_file = is_local_file
+            # A stream is guarded against premature EOF if it is a remote stream or cached stream (not a local user file)
+            self._is_remote = not is_local_file if stream_url else False
+            self._last_position = max(0.0, start_pos)
+            self._expected_duration = max(0.0, expected_duration)
+            if expected_duration > 0.0:
+                self._last_duration = expected_duration
+            else:
+                self._last_duration = 0.0
         headers = {key.lower(): value for key, value in (http_headers or {}).items()}
         self._mpv.user_agent = headers.get("user-agent") or FALLBACK_USER_AGENT
         self._mpv.referrer = headers.get("referer", "")
@@ -181,6 +244,13 @@ class AudioPlayer:
             self._mpv.play(stream_url)
         self._mpv.pause = False
 
+    def is_idle(self) -> bool:
+        """Check if mpv player is currently idle / stopped."""
+        try:
+            return bool(getattr(self._mpv, "idle_active", True))
+        except Exception:
+            return True
+
     def toggle_pause(self) -> bool:
         self._mpv.pause = not bool(self._mpv.pause)
         return bool(self._mpv.pause)
@@ -191,9 +261,11 @@ class AudioPlayer:
         except Exception as exc:
             logger.debug("mpv stop error: %s", exc)
 
-    def seek_absolute(self, seconds: float) -> None:
+    def seek_absolute(self, seconds: float, force: bool = False) -> None:
+        with self._lock:
+            self._last_position = max(0.0, float(seconds))
         now = time.monotonic()
-        if now - self._last_seek_at < 0.15:
+        if not force and now - self._last_seek_at < 0.15:
             return
         self._last_seek_at = now
         try:
@@ -202,21 +274,34 @@ class AudioPlayer:
             logger.debug("mpv seek_absolute ignored (%s)", exc)
 
     def set_volume(self, volume: int) -> None:
-        self._mpv.volume = max(0, min(100, int(volume)))
+        try:
+            self._mpv.volume = max(0, min(100, int(volume)))
+        except Exception:
+            pass
 
     def set_loop(self, enabled: bool) -> None:
         self._loop_enabled = enabled
         # Keep mpv's internal loop_file at "no" so mpv cleanly fires EOF events,
         # allowing MMP's application-level queue lifecycle to handle repeats.
-        self._mpv.loop_file = "no"
+        try:
+            self._mpv.loop_file = "no"
+        except Exception:
+            pass
 
     def _update_af(self) -> None:
         filters: list[str] = []
-        if self._eq_gains is not None:
+        if self._eq_gains is not None and any(gain != 0.0 for gain in self._eq_gains):
             filters.append(build_equalizer_af(self._eq_gains))
         if self._volume_normalization:
             filters.append("lavfi=[dynaudnorm]")
-        self._mpv.af = ",".join(filters) if filters else ""
+        new_af = ",".join(filters) if filters else ""
+        if getattr(self, "_last_af", None) == new_af:
+            return
+        self._last_af = new_af
+        try:
+            self._mpv.af = new_af
+        except Exception:
+            pass
 
     def set_volume_normalization(self, enabled: bool) -> None:
         self._volume_normalization = bool(enabled)
@@ -231,26 +316,40 @@ class AudioPlayer:
         self._update_af()
 
     def state(self) -> PlaybackState:
+        try:
+            pos = float(self._mpv.time_pos or 0.0)
+            dur = float(self._mpv.duration or 0.0)
+            paused = bool(self._mpv.pause)
+            vol = int(self._mpv.volume or 0)
+        except Exception:
+            pos = self._last_position
+            dur = self._last_duration or self._expected_duration
+            paused = True
+            vol = 70
+        with self._lock:
+            if pos > 0.0:
+                self._last_position = pos
+            if dur > 0.0:
+                self._last_duration = dur
         return PlaybackState(
-            paused=bool(self._mpv.pause),
-            position=float(self._mpv.time_pos or 0.0),
-            duration=float(self._mpv.duration or 0.0),
-            volume=int(self._mpv.volume or 0),
+            paused=paused,
+            position=pos,
+            duration=dur,
+            volume=vol,
             loop_enabled=self._loop_enabled,
         )
 
     def shutdown(self) -> None:
         """Safely stop and terminate mpv instance."""
+        with self._lock:
+            self._shutting_down = True
+            self.on_track_end = None
+            self.on_track_error = None
+        mpv_inst = getattr(self, "_mpv", None)
+        if mpv_inst is None:
+            return
         try:
-            self._mpv.stop()
-        except Exception:
-            pass
-        try:
-            self._mpv.quit()
-        except Exception:
-            pass
-        try:
-            self._mpv.terminate()
+            mpv_inst.terminate()
         except Exception as exc:
             logger.debug("Error terminating mpv: %s", exc)
 

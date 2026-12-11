@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from mmp.app import format_time, is_probably_arabic
 from mmp.downloader import DownloadService
+from mmp.formatting import format_time
 from mmp.models import Track
+from mmp.search import normalize_music_text
 
 
 def test_duration_label_formats_minutes_and_hours() -> None:
@@ -14,9 +15,9 @@ def test_unknown_duration_label() -> None:
     assert Track("1", "Song", "Artist", None, "YouTube", "https://example.test").duration_label == "--:--"
 
 
-def test_arabic_detection() -> None:
-    assert is_probably_arabic("فيروز")
-    assert not is_probably_arabic("fairuz")
+def test_arabic_normalization() -> None:
+    assert normalize_music_text("فَيروز") == "فيروز"
+    assert normalize_music_text("أحمد إسلام") == "احمد اسلام"
 
 
 def test_time_formatting() -> None:

@@ -10,6 +10,7 @@ import urllib.request
 from pathlib import Path
 from typing import Callable
 
+from .config import ensure_dir
 from .models import Track
 
 THUMB_DISPLAY_SIZE = 56
@@ -33,7 +34,7 @@ class ThumbnailService:
 
     def __init__(self, cache_dir: Path) -> None:
         self.cache_dir = Path(cache_dir)
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        ensure_dir(self.cache_dir)
         self._pil_ok = (
             "PIL.Image" in sys.modules
             or importlib.util.find_spec("PIL.Image") is not None

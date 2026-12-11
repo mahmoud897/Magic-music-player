@@ -1,4 +1,4 @@
-import os
+import argparse
 import shutil
 import subprocess
 import sys
@@ -7,6 +7,8 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+FRONTEND_DIR = ROOT / "frontend"
+WEB_DIST_DIR = ROOT / "src" / "mmp" / "web_dist"
 DIST_DIR = ROOT / "dist"
 BUILD_DIR = ROOT / "build"
 APP_NAME = "Magic Music Player"
@@ -21,8 +23,25 @@ def clean():
             shutil.rmtree(p, ignore_errors=True)
 
 
+def build_frontend():
+    print(">>> Building React + Tailwind frontend...")
+    npm_cmd = shutil.which("npm.cmd") or shutil.which("npm")
+    if not npm_cmd:
+        raise RuntimeError("npm was not found on PATH. Install Node.js or pass --skip-frontend.")
+    if not (FRONTEND_DIR / "node_modules").exists():
+        res = subprocess.run([npm_cmd, "install"], cwd=str(FRONTEND_DIR))
+        if res.returncode != 0:
+            raise RuntimeError(f"npm install failed with exit code {res.returncode}")
+    res = subprocess.run([npm_cmd, "run", "build"], cwd=str(FRONTEND_DIR))
+    if res.returncode != 0:
+        raise RuntimeError(f"Frontend build failed with exit code {res.returncode}")
+
+
 def build_pyinstaller():
     print(">>> Running PyInstaller...")
+    if not (WEB_DIST_DIR / "index.html").exists():
+        raise RuntimeError(f"Missing built frontend at {WEB_DIST_DIR}. Run npm run build first.")
+
     python_exe = sys.executable
     icon_path = ROOT / "assets" / "icon.ico"
 
@@ -36,16 +55,23 @@ def build_pyinstaller():
         f"--icon={icon_path}",
         "--paths=src",
         f"--add-data={icon_path};assets",
-        "--collect-all=customtkinter",
+        f"--add-data={WEB_DIST_DIR};web_dist",
+        "--collect-all=webview",
+        "--collect-all=pythonnet",
+        "--collect-all=clr_loader",
         "--collect-submodules=yt_dlp",
-        "--collect-all=arabic_reshaper",
-        "--collect-all=bidi",
+        "--collect-data=yt_dlp",
         "--hidden-import=PIL",
         "--hidden-import=PIL.Image",
-        "--hidden-import=PIL.ImageTk",
+        "--hidden-import=pystray",
+        "--hidden-import=tornado",
+        "--hidden-import=psutil",
         "--hidden-import=mpv",
         "--hidden-import=sqlite3",
-        "--hidden-import=darkdetect",
+        "--exclude-module=customtkinter",
+        "--exclude-module=tkinter",
+        "--exclude-module=arabic_reshaper",
+        "--exclude-module=bidi",
         "--exclude-module=PIL._avif",
         "--exclude-module=pytest",
         "--exclude-module=_pytest",
@@ -55,8 +81,6 @@ def build_pyinstaller():
         "--exclude-module=PyInstaller",
         "--exclude-module=pydoc",
         "--exclude-module=doctest",
-        "--exclude-module=tkinter.test",
-        "--exclude-module=test",
         "--clean",
         "-y",
         str(ROOT / "run.py"),
@@ -70,7 +94,6 @@ def build_pyinstaller():
 
 def bundle_tools_and_assets():
     print(">>> Bundling tools and dependencies into package...")
-    # Bundle FFmpeg
     target_ffmpeg = PACKAGE_DIR / "tools" / "ffmpeg"
     target_ffmpeg.mkdir(parents=True, exist_ok=True)
     src_ffmpeg = ROOT / "tools" / "ffmpeg" / "ffmpeg.exe"
@@ -78,7 +101,6 @@ def bundle_tools_and_assets():
         print(f"Copying FFmpeg from {src_ffmpeg}...")
         shutil.copy2(src_ffmpeg, target_ffmpeg / "ffmpeg.exe")
 
-    # Bundle libmpv
     target_mpv = PACKAGE_DIR / "tools" / "mpv"
     target_mpv.mkdir(parents=True, exist_ok=True)
     src_mpv_dir = ROOT / "tools" / "mpv"
@@ -88,34 +110,22 @@ def bundle_tools_and_assets():
             print(f"Copying {dll_name}...")
             shutil.copy2(src_dll, target_mpv / dll_name)
 
-    # Create empty downloads folder
     (PACKAGE_DIR / "downloads").mkdir(parents=True, exist_ok=True)
 
-    # Create README for users
     readme_content = """=================================================
-  Magic Music Player (MMP) v0.3.0
+  Magic Music Player (MMP) v1.0.0
 =================================================
-
-Thank you for trying Magic Music Player!
 
 HOW TO RUN:
 1. Double-click "Magic Music Player.exe" to launch.
-2. No Python, no FFmpeg, and no additional software is required.
+2. No Python, no Node, no FFmpeg, and no additional software is required.
 
-NEW IN THIS RELEASE (v0.3.0):
-- Instant Search Suggestions: Real-time query autocomplete pills as you type.
-- Snappy Search Results: Chunked rendering and smart row recycling for fluid scrolling.
-- Cache & Storage Management: Configurable storage limits, auto-cleanup, and manual cache clearing in Settings.
-- Enhanced Lyrics Support: Synced timestamps, active line highlighting, and smooth auto-scrolling.
-- UI & Stability Polish: Faster track loading, responsive theme switching, and bug fixes.
-
-CORE FEATURES:
-- Multi-Engine Search across YouTube, YouTube Music, and SoundCloud.
-- High-fidelity, ad-free audio streaming.
-- Built-in 10-Band Equalizer with custom presets.
-- Full Arabic search and display support with RTL text shaping.
-- One-click track downloader with metadata and album art.
-- Ultra-lightweight and minimal resource footprint.
+NEW IN v1.0.0:
+- Discord-inspired React + Tailwind UI powered by lightweight Edge WebView2.
+- Spotify, YouTube, YouTube Music, SoundCloud, Deezer & Apple Music playlist import (ad-free playback).
+- Fast InnerTube + SoundCloud v2 search with Arabic/English normalization, filters & deduplication.
+- 50+ Settings across Appearance, Audio Output, 10-Band EQ, Downloads, Work Mode (Tray/Boss Key), and Network Proxy.
+- Local Music folder scanner, Ctrl+K Quick Switcher, drag-and-drop playlists & queue, and Mini-Player.
 
 Enjoy listening!
 """
@@ -134,14 +144,19 @@ def create_zip_archive():
     size_mb = zip_path.stat().st_size / (1024 * 1024)
     print(f"Package created successfully: {zip_path} ({size_mb:.2f} MB)")
 
-    # Also provide a versioned zip for convenience
-    versioned_zip = DIST_DIR / "Magic-Music-Player-v0.3.0-Windows-x64.zip"
+    versioned_zip = DIST_DIR / "Magic-Music-Player-v1.0.0-Windows-x64.zip"
     shutil.copy2(zip_path, versioned_zip)
     print(f"Created versioned copy: {versioned_zip}")
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--skip-frontend", action="store_true", help="Reuse existing src/mmp/web_dist build.")
+    args = parser.parse_args()
+
     clean()
+    if not args.skip_frontend:
+        build_frontend()
     build_pyinstaller()
     bundle_tools_and_assets()
     create_zip_archive()
@@ -154,4 +169,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

@@ -6,17 +6,66 @@ import re
 import shutil
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
-from .config import APP_DIR
+from .config import APP_DIR, ensure_dir
 from .logging_config import get_logger
 
 logger = get_logger("cache")
 
 
 _FAST_AUDIO_EXTS = ("m4a", "opus", "webm", "mp3", "ogg", "flac", "wav", "aac", "mp4")
+_CACHE_RANGE_CHUNK_BYTES = 2 * 1024 * 1024  # 2 MiB bounded Range chunks avoid YouTube ~32 KB/s throttling
+_MANIFEST_EXTS = (".m3u8", ".m3u", ".mpd")
+_NON_AUDIO_MIME_TYPES = frozenset({
+    "application/vnd.apple.mpegurl",
+    "application/x-mpegurl",
+    "audio/mpegurl",
+    "audio/x-mpegurl",
+    "application/dash+xml",
+    "application/json",
+    "application/xml",
+    "text/xml",
+    "text/html",
+    "text/plain",
+})
+_NON_AUDIO_PREFIXES = (b"#extm3u", b"#ext-", b"<!doctype", b"<html", b"<?xml", b"{")
+
+
+def is_manifest_stream_url(stream_url: str) -> bool:
+    """Return True if URL points to a segmented playlist/manifest rather than a single audio file."""
+    if not stream_url:
+        return False
+    try:
+        path = urlparse(stream_url).path.lower()
+    except Exception:
+        path = stream_url.split("?", 1)[0].lower()
+    return path.endswith(_MANIFEST_EXTS)
+
+
+def _is_non_audio_content_type(content_type: str | None) -> bool:
+    if not content_type:
+        return False
+    mime = content_type.split(";", 1)[0].strip().lower()
+    return mime in _NON_AUDIO_MIME_TYPES or mime.startswith("text/")
+
+
+def _has_non_audio_header(data: bytes) -> bool:
+    if not data:
+        return False
+    return data.lstrip()[:64].lower().startswith(_NON_AUDIO_PREFIXES)
+
+
+def _read_file_head(path: Path, size: int = 128) -> bytes:
+    try:
+        with open(path, "rb") as f:
+            return f.read(size)
+    except OSError:
+        return b""
 
 
 class AudioCacheManager:
@@ -25,9 +74,10 @@ class AudioCacheManager:
     def __init__(self, cache_dir: Path | None = None, max_size_bytes: int = 1024 * 1024 * 1024) -> None:
         self.cache_dir = (cache_dir or (APP_DIR / "cache")).resolve()
         self.max_size_bytes = max_size_bytes
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        ensure_dir(self.cache_dir)
         self._active_downloads: set[str] = set()
         self._duration_cache: dict[tuple[str, int, int], float | None] = {}
+        self._valid_header_cache: set[tuple[str, int, int]] = set()
         self._lock = threading.RLock()
 
     def _hash_key(self, track_id: str) -> str:
@@ -64,17 +114,36 @@ class AudioCacheManager:
                 continue
             if not candidate.is_file() or st.st_size <= 4096:
                 continue
+            stat_key = (str(candidate), st.st_mtime_ns, st.st_size)
+            with self._lock:
+                header_verified = stat_key in self._valid_header_cache
+            if not header_verified:
+                if _has_non_audio_header(_read_file_head(candidate)):
+                    logger.warning("Evicting non-audio playlist/HTML cached file for %s: %s", track_id, candidate)
+                    with self._lock:
+                        self._duration_cache.pop(stat_key, None)
+                        try:
+                            candidate.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    continue
+                with self._lock:
+                    if len(self._valid_header_cache) >= 512:
+                        self._valid_header_cache.clear()
+                    self._valid_header_cache.add(stat_key)
             if expected_duration > 10.0:
                 dur = self._probe_cached_duration(candidate, st)
-                if dur is not None and dur < (expected_duration * 0.85):
+                if dur is None or dur < (expected_duration * 0.85):
                     logger.warning(
-                        "Evicting truncated cached file for %s (%.1fs < %.1fs): %s",
+                        "Evicting invalid or truncated cached file for %s (%.1fs < %.1fs): %s",
                         track_id,
-                        dur,
+                        dur or 0.0,
                         expected_duration,
                         candidate,
                     )
                     with self._lock:
+                        self._duration_cache.pop(stat_key, None)
+                        self._valid_header_cache.discard(stat_key)
                         try:
                             candidate.unlink(missing_ok=True)
                         except OSError:
@@ -194,6 +263,9 @@ class AudioCacheManager:
             return None
         if not (stream_url.startswith("http://") or stream_url.startswith("https://")):
             return None
+        if is_manifest_stream_url(stream_url):
+            logger.debug("Skipping background stream cache for manifest URL (%s)", track_id)
+            return None
 
         # Check if already present on disk
         if self.get_cached_audio(track_id, expected_duration=expected_duration) is not None:
@@ -228,22 +300,49 @@ class AudioCacheManager:
                     except ValueError:
                         pass
 
+                chunk_limit = _CACHE_RANGE_CHUNK_BYTES
+                use_bounded_range = True
                 downloaded = 0
                 max_stream_retries = 5
-                max_attempts = 15
                 retries = 0
                 attempts = 0
+                non_audio_abort = False
 
-                while retries < max_stream_retries and attempts < max_attempts:
+                while retries < max_stream_retries:
+                    max_attempts = (
+                        max(200, (expected_total // chunk_limit) + max_stream_retries + 20)
+                        if expected_total
+                        else 200
+                    )
+                    if attempts >= max_attempts:
+                        break
                     attempts += 1
+                    requested_len: int | None = None
                     try:
                         cur_headers = dict(req_headers)
-                        if downloaded > 0:
+                        if use_bounded_range:
+                            if expected_total is not None and expected_total > 0:
+                                chunk_end = min(downloaded + chunk_limit - 1, expected_total - 1)
+                                requested_len = chunk_end - downloaded + 1
+                                cur_headers["Range"] = f"bytes={downloaded}-{chunk_end}"
+                            else:
+                                chunk_end = downloaded + chunk_limit - 1
+                                requested_len = chunk_end - downloaded + 1
+                                cur_headers["Range"] = f"bytes={downloaded}-{chunk_end}"
+                        elif downloaded > 0:
                             cur_headers["Range"] = f"bytes={downloaded}-"
 
                         req = urllib.request.Request(stream_url, headers=cur_headers)
 
                         with urllib.request.urlopen(req, timeout=20.0) as response:
+                            if _is_non_audio_content_type(response.headers.get("Content-Type")):
+                                logger.warning(
+                                    "Skipping non-audio stream response for %s (Content-Type=%s)",
+                                    track_id,
+                                    response.headers.get("Content-Type"),
+                                )
+                                non_audio_abort = True
+                                break
                             status = getattr(response, "status", None)
                             if downloaded > 0 and status == 200:
                                 # Server ignored Range header; restart clean instead of appending from byte 0
@@ -252,26 +351,45 @@ class AudioCacheManager:
                                     expected_total = None
                             mode = "wb" if downloaded == 0 else "ab"
 
-                            if expected_total is None:
-                                cl_header = response.headers.get("Content-Length")
-                                cr_header = response.headers.get("Content-Range")
-                                if cr_header:
-                                    m_cr = re.search(r"/(\d+)$", cr_header)
-                                    if m_cr:
-                                        expected_total = int(m_cr.group(1))
-                                if expected_total is None and cl_header and cl_header.isdigit():
-                                    expected_total = downloaded + int(cl_header)
+                            cl_header = response.headers.get("Content-Length")
+                            cr_header = response.headers.get("Content-Range")
+                            cr_span: int | None = None
+                            if cr_header:
+                                m_cr_span = re.match(r"^\s*bytes\s+(\d+)-(\d+)/(\d+|\*)\s*$", cr_header, re.IGNORECASE)
+                                if m_cr_span:
+                                    cr_start = int(m_cr_span.group(1))
+                                    cr_end = int(m_cr_span.group(2))
+                                    cr_span = cr_end - cr_start + 1
+                                    if expected_total is None and m_cr_span.group(3).isdigit():
+                                        expected_total = int(m_cr_span.group(3))
+                            if expected_total is None and status == 200 and cl_header and cl_header.isdigit():
+                                expected_total = int(cl_header)
+                            if expected_total is None and status != 206 and cl_header and cl_header.isdigit():
+                                expected_total = downloaded + int(cl_header)
 
                             bytes_read_this_attempt = 0
+                            is_first_chunk = downloaded == 0
                             with open(part_target, mode) as out_file:
                                 while True:
                                     chunk = response.read(64 * 1024)
                                     if not chunk:
                                         break
+                                    if is_first_chunk:
+                                        is_first_chunk = False
+                                        if _has_non_audio_header(chunk):
+                                            logger.warning(
+                                                "Aborting stream cache for %s: payload header is playlist/HTML",
+                                                track_id,
+                                            )
+                                            non_audio_abort = True
+                                            break
                                     out_file.write(chunk)
                                     chunk_len = len(chunk)
                                     downloaded += chunk_len
                                     bytes_read_this_attempt += chunk_len
+
+                        if non_audio_abort:
+                            break
 
                         if expected_total is not None and downloaded >= expected_total:
                             break
@@ -279,10 +397,30 @@ class AudioCacheManager:
                         if bytes_read_this_attempt == 0:
                             break
 
-                        # Server closed early before expected_total; count as a retry to avoid infinite loops
+                        slice_complete = status == 206 and (
+                            (requested_len is not None and bytes_read_this_attempt >= requested_len)
+                            or (cr_span is not None and cr_span >= 65536 and bytes_read_this_attempt >= cr_span)
+                        )
+                        if slice_complete:
+                            retries = 0
+                            continue
+
+                        # Server closed early before expected_total or slice end; count as a retry
                         retries += 1
                         time.sleep(0.5)
 
+                    except urllib.error.HTTPError as http_err:
+                        if downloaded == 0 and use_bounded_range and http_err.code in (400, 416):
+                            use_bounded_range = False
+                            continue
+                        logger.debug(
+                            "Background stream HTTP error %s at %d bytes for %s",
+                            http_err.code,
+                            downloaded,
+                            track_id,
+                        )
+                        retries += 1
+                        time.sleep(0.5)
                     except Exception as loop_err:
                         logger.debug(
                             "Background stream chunk read error at %d bytes for %s: %s",
@@ -293,8 +431,8 @@ class AudioCacheManager:
                         retries += 1
                         time.sleep(0.5)
 
-                is_complete = True
-                if expected_total is not None and expected_total > 0:
+                is_complete = not non_audio_abort
+                if is_complete and expected_total is not None and expected_total > 0:
                     if downloaded < int(expected_total * 0.95):
                         logger.warning(
                             "Background stream download truncated for %s: got %d of %d bytes",
@@ -304,14 +442,18 @@ class AudioCacheManager:
                         )
                         is_complete = False
 
+                if is_complete and part_target.exists() and _has_non_audio_header(_read_file_head(part_target)):
+                    logger.warning("Discarding non-audio playlist/HTML cached file for %s", track_id)
+                    is_complete = False
+
                 if is_complete and expected_duration > 10.0 and part_target.exists():
                     from .downloader import probe_audio_duration
                     actual_dur = probe_audio_duration(part_target)
-                    if actual_dur is not None and actual_dur < (expected_duration * 0.85):
+                    if actual_dur is None or actual_dur < (expected_duration * 0.85):
                         logger.warning(
-                            "Background stream download truncated for %s: probed %.1fs < expected %.1fs",
+                            "Background stream download invalid or truncated for %s: probed %.1fs < expected %.1fs",
                             track_id,
-                            actual_dur,
+                            actual_dur or 0.0,
                             expected_duration,
                         )
                         is_complete = False

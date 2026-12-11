@@ -1,0 +1,146 @@
+@import "tailwindcss";
+
+:root {
+  --bg-rail: #1e1f22;
+  --bg-sidebar: #2b2d31;
+  --bg-stage: #313338;
+  --bg-player: #232428;
+  --bg-elevated: #2b2d31;
+  --bg-hover: rgba(255, 255, 255, 0.06);
+  --bg-active: rgba(255, 255, 255, 0.11);
+  --bg-input: #1e1f22;
+  --border-subtle: rgba(255, 255, 255, 0.06);
+  --text-primary: #f2f3f5;
+  --text-secondary: #b5bac1;
+  --text-muted: #80848e;
+  --accent: #5865f2;
+  --accent-hover: #4752c4;
+  --accent-soft: rgba(88, 101, 242, 0.18);
+  --success: #23a559;
+  --warning: #f0b232;
+  --danger: #f23f42;
+}
+
+[data-theme="midnight_oled"] {
+  --bg-rail: #000000;
+  --bg-sidebar: #090a0d;
+  --bg-stage: #0e1015;
+  --bg-player: #050608;
+  --bg-elevated: #14171f;
+  --bg-input: #050608;
+  --border-subtle: rgba(255, 255, 255, 0.08);
+}
+
+[data-theme="graphite"] {
+  --bg-rail: #18191c;
+  --bg-sidebar: #202225;
+  --bg-stage: #292b2f;
+  --bg-player: #1e2024;
+  --bg-elevated: #2f3136;
+  --bg-input: #18191c;
+}
+
+[data-theme="light"] {
+  --bg-rail: #e3e5e8;
+  --bg-sidebar: #f2f3f5;
+  --bg-stage: #ffffff;
+  --bg-player: #ebedef;
+  --bg-elevated: #f2f3f5;
+  --bg-hover: rgba(0, 0, 0, 0.05);
+  --bg-active: rgba(0, 0, 0, 0.09);
+  --bg-input: #e3e5e8;
+  --border-subtle: rgba(0, 0, 0, 0.08);
+  --text-primary: #060607;
+  --text-secondary: #4e5058;
+  --text-muted: #6d6f78;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  font-family: "Inter", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  background: var(--bg-rail);
+  color: var(--text-primary);
+}
+
+/* Custom Discord-style thin scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(128, 132, 142, 0.35);
+  border-radius: 9999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(128, 132, 142, 0.6);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+/* Reduced motion support */
+.reduced-motion *,
+.reduced-motion *::before,
+.reduced-motion *::after {
+  animation-duration: 0.01ms !important;
+  transition-duration: 0.01ms !important;
+}
+
+/* Range sliders styled like Discord audio/seek bars */
+input[type="range"].discord-range {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].discord-range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: rgba(128, 132, 142, 0.35);
+}
+
+input[type="range"].discord-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 12px;
+  width: 12px;
+  border-radius: 9999px;
+  background: var(--text-primary);
+  margin-top: -4px;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+  transition: transform 0.12s ease;
+}
+
+input[type="range"].discord-range:hover::-webkit-slider-thumb {
+  transform: scale(1.2);
+}
+
+/* Animated playing equalizer bars */
+@keyframes eq-bounce {
+  0%, 100% { transform: scaleY(0.35); }
+  50% { transform: scaleY(1); }
+}
+
+.eq-bar {
+  transform-origin: bottom;
+  animation: eq-bounce 0.85s ease-in-out infinite;
+}
+.eq-bar-2 { animation-delay: 0.2s; }
+.eq-bar-3 { animation-delay: 0.45s; }

@@ -1,15 +1,16 @@
 [project]
 name = "magic-music-player-mmp"
-version = "0.3.0"
-description = "Ultra-lightweight desktop music search, streaming, and download app."
+version = "1.0.0"
+description = "Ultra-lightweight desktop music search, streaming, playlist, and download app."
 requires-python = ">=3.10"
 dependencies = [
-    "customtkinter>=5.2.2",
+    "pywebview>=5.3",
+    "pystray>=0.19.5",
+    "tornado>=6.4",
     "yt-dlp>=2026.8.19",
     "python-mpv>=1.0.7",
     "pillow>=10.4.0",
-    "arabic-reshaper>=3.0.0",
-    "python-bidi>=0.4.2",
+    "psutil>=6.0.0",
 ]
 
 [project.optional-dependencies]

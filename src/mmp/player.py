@@ -10,6 +10,7 @@ from typing import Callable, Iterable
 
 from .config import PROJECT_ROOT
 from .logging_config import get_logger
+from .stream_proxy import LocalStreamProxy, should_proxy_stream
 
 logger = get_logger("player")
 
@@ -119,10 +120,13 @@ class AudioPlayer:
             demuxer_readahead_secs=45,
             network_timeout=30,
             stream_buffer_size=4 * 1024 * 1024,
-            demuxer_lavf_o="reconnect=1,reconnect_at_eof=1,reconnect_streamed=1,reconnect_delay_max=5",
+            stream_lavf_o="reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
+            demuxer_lavf_o="reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
             force_seekable=True,
         )
+        self._stream_proxy: LocalStreamProxy | None = None
         self._mpv.volume = 70
+        self._max_volume = 100
         self._loop_enabled = False
         self._volume_normalization = False
         self._eq_gains: list[float] | None = None
@@ -211,6 +215,18 @@ class AudioPlayer:
                 except Exception as exc:
                     logger.warning("Error in on_track_error callback: %s", exc)
 
+    def _maybe_proxy_url(self, stream_url: str, http_headers: dict[str, str] | None) -> str:
+        """Route direct HTTP(S) audio streams through bounded Range loopback proxy."""
+        if not should_proxy_stream(stream_url):
+            return stream_url
+        with self._lock:
+            if getattr(self, "_shutting_down", False):
+                return stream_url
+            if self._stream_proxy is None:
+                self._stream_proxy = LocalStreamProxy()
+            proxy = self._stream_proxy
+        return proxy.register(stream_url, headers=http_headers)
+
     def play(
         self,
         stream_url: str,
@@ -234,14 +250,23 @@ class AudioPlayer:
         self._mpv.referrer = headers.get("referer", "")
         cookie = headers.get("cookie")
         self._mpv.http_header_fields = f"Cookie: {cookie}" if cookie else ""
+        playback_url = stream_url if is_local_file else self._maybe_proxy_url(stream_url, http_headers)
+        try:
+            if playback_url != stream_url:
+                self._mpv.http_proxy = ""
+            else:
+                env_proxy = os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy") or ""
+                self._mpv.http_proxy = env_proxy
+        except Exception:
+            pass
         if start_pos > 0.0:
             try:
-                self._mpv.loadfile(stream_url, "replace", start=f"{max(0.0, start_pos):.2f}")
+                self._mpv.loadfile(playback_url, "replace", start=f"{max(0.0, start_pos):.2f}")
             except Exception as exc:
                 logger.warning("loadfile with start position failed (%s), using regular play", exc)
-                self._mpv.play(stream_url)
+                self._mpv.play(playback_url)
         else:
-            self._mpv.play(stream_url)
+            self._mpv.play(playback_url)
         self._mpv.pause = False
 
     def is_idle(self) -> bool:
@@ -258,6 +283,8 @@ class AudioPlayer:
     def stop(self) -> None:
         try:
             self._mpv.stop()
+            if hasattr(self._mpv, "playlist_clear"):
+                self._mpv.playlist_clear()
         except Exception as exc:
             logger.debug("mpv stop error: %s", exc)
 
@@ -275,9 +302,66 @@ class AudioPlayer:
 
     def set_volume(self, volume: int) -> None:
         try:
-            self._mpv.volume = max(0, min(100, int(volume)))
+            limit = max(100, min(150, getattr(self, "_max_volume", 100)))
+            self._mpv.volume = max(0, min(limit, int(volume)))
         except Exception:
             pass
+
+    def set_max_volume(self, max_volume: int) -> None:
+        limit = max(100, min(150, int(max_volume)))
+        self._max_volume = limit
+        try:
+            self._mpv.volume_max = limit
+            if int(self._mpv.volume or 0) > limit:
+                self._mpv.volume = limit
+        except Exception:
+            pass
+
+    def set_speed(self, speed: float, pitch_correction: bool = True) -> None:
+        try:
+            self._mpv.speed = max(0.5, min(2.0, float(speed)))
+            self._mpv.audio_pitch_correction = bool(pitch_correction)
+        except Exception:
+            pass
+
+    def set_readahead(self, seconds: int) -> None:
+        try:
+            self._mpv.demuxer_readahead_secs = max(10, min(120, int(seconds)))
+        except Exception:
+            pass
+
+    def list_audio_devices(self) -> list[dict[str, str]]:
+        try:
+            raw = getattr(self._mpv, "audio_device_list", None) or []
+            devices: list[dict[str, str]] = []
+            for item in raw:
+                if isinstance(item, dict):
+                    name = str(item.get("name") or "")
+                    desc = str(item.get("description") or name)
+                    if name:
+                        devices.append({"name": name, "description": desc})
+            return devices or [{"name": "auto", "description": "Default System Output"}]
+        except Exception:
+            return [{"name": "auto", "description": "Default System Output"}]
+
+    def set_audio_device(self, device_name: str) -> None:
+        try:
+            self._mpv.audio_device = device_name or "auto"
+        except Exception as exc:
+            logger.debug("Could not set audio device %r: %s", device_name, exc)
+
+    def fade_volume(self, start_vol: int, end_vol: int, duration_seconds: float) -> None:
+        steps = max(2, min(20, int(duration_seconds / 0.05)))
+        if duration_seconds <= 0.05:
+            self.set_volume(end_vol)
+            return
+        step_sleep = duration_seconds / steps
+        for i in range(1, steps + 1):
+            if getattr(self, "_shutting_down", False):
+                break
+            vol = int(round(start_vol + (end_vol - start_vol) * (i / steps)))
+            self.set_volume(vol)
+            time.sleep(step_sleep)
 
     def set_loop(self, enabled: bool) -> None:
         self._loop_enabled = enabled
@@ -345,6 +429,13 @@ class AudioPlayer:
             self._shutting_down = True
             self.on_track_end = None
             self.on_track_error = None
+            proxy = getattr(self, "_stream_proxy", None)
+            self._stream_proxy = None
+        if proxy is not None:
+            try:
+                proxy.shutdown()
+            except Exception as exc:
+                logger.debug("Error shutting down stream proxy: %s", exc)
         mpv_inst = getattr(self, "_mpv", None)
         if mpv_inst is None:
             return

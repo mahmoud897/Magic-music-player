@@ -5,11 +5,12 @@ __pycache__/
 *.egg-info/
 .eggs/
 
-# Virtual environments
+# Virtual environments & frontend deps
 .venv/
 env/
 venv/
 ENV/
+frontend/node_modules/
 
 # Build artifacts and binaries (do not commit .exe and packages to git repository)
 build/

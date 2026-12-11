@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from .config import APP_DIR
+from .config import APP_DIR, ensure_dir, get_app_dir
 
 _INITIALIZED = False
 
@@ -16,8 +17,9 @@ def setup_logging(log_level: int = logging.INFO) -> None:
     if _INITIALIZED:
         return
 
-    APP_DIR.mkdir(parents=True, exist_ok=True)
-    log_file = APP_DIR / "mmp.log"
+    target_dir = Path(os.environ["MMP_CONFIG_DIR"]) if os.environ.get("MMP_CONFIG_DIR") else APP_DIR
+    app_dir = ensure_dir(target_dir)
+    log_file = app_dir / "mmp.log"
 
     root_logger = logging.getLogger("mmp")
     root_logger.setLevel(log_level)

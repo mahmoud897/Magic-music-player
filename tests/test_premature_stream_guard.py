@@ -92,10 +92,11 @@ def test_player_local_track_premature_eof_not_treated_as_error() -> None:
 
 
 def test_app_saves_position_on_stream_cutoff() -> None:
-    from mmp.app import MagicMusicPlayerApp
+    from mmp.controller import MMPController
 
-    app = MagicMock(spec=MagicMusicPlayerApp)
-    app.current_track = Track(
+    ctrl = MagicMock(spec=MMPController)
+    ctrl._is_closed = False
+    ctrl.current_track = Track(
         id="test_id",
         title="Test Song",
         artist="Artist",
@@ -103,25 +104,27 @@ def test_app_saves_position_on_stream_cutoff() -> None:
         source="YouTube",
         webpage_url="https://youtube.com/watch?v=123",
     )
-    app._current_track_retried = False
-    app.player = MagicMock()
-    app.player._last_position = 42.0
-    app.stream_extractor = MagicMock()
-    app.stream_extractor._stream_cache = {"https://youtube.com/watch?v=123": MagicMock()}
+    ctrl._track_retry_count = 0
+    ctrl._track_last_retry_pos = -1.0
+    ctrl.config_model = MagicMock()
+    ctrl.config_model.stream_retries = 3
+    ctrl.player = MagicMock()
+    ctrl.player._last_position = 42.0
+    ctrl.stream_extractor = MagicMock()
+    ctrl.cache_manager = MagicMock()
 
-    # Call actual unbound method on the mock app
-    MagicMusicPlayerApp._on_track_playback_error(app, "Stream connection dropped prematurely")
+    MMPController._on_player_track_error(ctrl, "Stream connection dropped prematurely")
 
-    # Assert pending restore position was preserved to resume, not reset to 0
-    assert app._pending_restore_position == 42.0
-    app._begin_playback.assert_called_once_with(app.current_track, is_retry=True)
+    assert ctrl._pending_restore_position == 42.0
+    ctrl._begin_playback.assert_called_once_with(ctrl.current_track, is_retry=True)
 
 
 def test_app_resumes_on_subsequent_stream_drop_after_progress() -> None:
-    from mmp.app import MagicMusicPlayerApp
+    from mmp.controller import MMPController
 
-    app = MagicMock(spec=MagicMusicPlayerApp)
-    app.current_track = Track(
+    ctrl = MagicMock(spec=MMPController)
+    ctrl._is_closed = False
+    ctrl.current_track = Track(
         id="test_id_long",
         title="Amal Dunqul Poem",
         artist="Amal Dunqul",
@@ -129,37 +132,35 @@ def test_app_resumes_on_subsequent_stream_drop_after_progress() -> None:
         source="YouTube",
         webpage_url="https://youtube.com/watch?v=poem",
     )
-    app._current_track_retried = False
-    app._track_retry_count = 0
-    app._track_last_retry_pos = -1.0
-    app.player = MagicMock()
-    app.stream_extractor = MagicMock()
-    app.stream_extractor._stream_cache = {}
-    app.cache_manager = MagicMock()
+    ctrl._track_retry_count = 0
+    ctrl._track_last_retry_pos = -1.0
+    ctrl.config_model = MagicMock()
+    ctrl.config_model.stream_retries = 3
+    ctrl.player = MagicMock()
+    ctrl.stream_extractor = MagicMock()
+    ctrl.cache_manager = MagicMock()
 
-    # Drop 1: at 79.6s
-    app.player._last_position = 79.6
-    MagicMusicPlayerApp._on_track_playback_error(app, "Stream connection dropped prematurely")
-    assert app._pending_restore_position == 79.6
-    assert app._track_retry_count == 1
-    assert app._track_last_retry_pos == 79.6
-    app._begin_playback.assert_called_with(app.current_track, is_retry=True)
+    ctrl.player._last_position = 79.6
+    MMPController._on_player_track_error(ctrl, "Stream connection dropped prematurely")
+    assert ctrl._pending_restore_position == 79.6
+    assert ctrl._track_retry_count == 1
+    assert ctrl._track_last_retry_pos == 79.6
+    ctrl._begin_playback.assert_called_with(ctrl.current_track, is_retry=True)
 
-    # Song resumes and plays until 219.4s (progressed 139.8s forward!)
-    app.player._last_position = 219.4
-    MagicMusicPlayerApp._on_track_playback_error(app, "Stream connection dropped prematurely")
-    # Because it made progress >= 4.0s, retry count was reset and retry was allowed!
-    assert app._pending_restore_position == 219.4
-    assert app._track_retry_count == 1  # reset to 0 + 1 = 1
-    assert app._track_last_retry_pos == 219.4
-    assert app._begin_playback.call_count == 2
+    ctrl.player._last_position = 219.4
+    MMPController._on_player_track_error(ctrl, "Stream connection dropped prematurely")
+    assert ctrl._pending_restore_position == 219.4
+    assert ctrl._track_retry_count == 1
+    assert ctrl._track_last_retry_pos == 219.4
+    assert ctrl._begin_playback.call_count == 2
 
 
 def test_app_caps_retries_at_same_stall_position() -> None:
-    from mmp.app import MagicMusicPlayerApp
+    from mmp.controller import MMPController
 
-    app = MagicMock(spec=MagicMusicPlayerApp)
-    app.current_track = Track(
+    ctrl = MagicMock(spec=MMPController)
+    ctrl._is_closed = False
+    ctrl.current_track = Track(
         id="stuck_track",
         title="Stuck Song",
         artist="Artist",
@@ -167,41 +168,35 @@ def test_app_caps_retries_at_same_stall_position() -> None:
         source="YouTube",
         webpage_url="https://youtube.com/watch?v=stuck",
     )
-    app._current_track_retried = False
-    app._track_retry_count = 0
-    app._track_last_retry_pos = -1.0
-    app.current_stream_url = "http://stream"
-    app.player = MagicMock()
-    app.player._last_position = 10.0
-    app.stream_extractor = MagicMock()
-    app.stream_extractor._stream_cache = {}
-    app.cache_manager = MagicMock()
+    ctrl._track_retry_count = 0
+    ctrl._track_last_retry_pos = -1.0
+    ctrl.current_stream_url = "http://stream"
+    ctrl.config_model = MagicMock()
+    ctrl.config_model.stream_retries = 3
+    ctrl.player = MagicMock()
+    ctrl.player._last_position = 10.0
+    ctrl.stream_extractor = MagicMock()
+    ctrl.cache_manager = MagicMock()
 
-    # Retry 1 at 10.0s
-    MagicMusicPlayerApp._on_track_playback_error(app, "error")
-    assert app._track_retry_count == 1
+    MMPController._on_player_track_error(ctrl, "error")
+    assert ctrl._track_retry_count == 1
+    MMPController._on_player_track_error(ctrl, "error")
+    assert ctrl._track_retry_count == 2
+    MMPController._on_player_track_error(ctrl, "error")
+    assert ctrl._track_retry_count == 3
 
-    # Retry 2 at 10.0s (no progress)
-    MagicMusicPlayerApp._on_track_playback_error(app, "error")
-    assert app._track_retry_count == 2
-
-    # Retry 3 at 10.0s
-    MagicMusicPlayerApp._on_track_playback_error(app, "error")
-    assert app._track_retry_count == 3
-
-    # 4th failure at 10.0s -> retries exhausted!
-    MagicMusicPlayerApp._on_track_playback_error(app, "error")
-    # Must clear stream url so user can retry, and not attempt another auto-retry
-    assert app.current_stream_url is None
-    app.toast.assert_called_with("Playback error. Press Play to retry.")
-    assert app._begin_playback.call_count == 3
+    MMPController._on_player_track_error(ctrl, "error")
+    assert ctrl.current_stream_url is None
+    assert ctrl.playback_status == "error"
+    ctrl.toast.assert_called_with("Playback error. Press Play to retry.", "error")
+    assert ctrl._begin_playback.call_count == 3
 
 
 def test_app_toggle_pause_resumes_when_player_is_idle() -> None:
-    from mmp.app import MagicMusicPlayerApp
+    from mmp.controller import MMPController
 
-    app = MagicMock(spec=MagicMusicPlayerApp)
-    app.current_track = Track(
+    ctrl = MagicMock(spec=MMPController)
+    ctrl.current_track = Track(
         id="paused_track",
         title="Paused Track",
         artist="Artist",
@@ -209,16 +204,17 @@ def test_app_toggle_pause_resumes_when_player_is_idle() -> None:
         source="YouTube",
         webpage_url="https://youtube.com/watch?v=paused",
     )
-    app.current_stream_url = "http://old_stream"
-    app.player = MagicMock()
-    app.player._last_position = 88.0
-    # Simulate mpv is idle (stream ended/dropped)
-    app.player.is_idle.return_value = True
+    ctrl.current_stream_url = "http://old_stream"
+    ctrl.player = MagicMock()
+    ctrl.player._last_position = 88.0
+    ctrl.player.is_idle.return_value = True
+    ctrl.stream_extractor = MagicMock()
 
-    MagicMusicPlayerApp._toggle_pause(app)
+    MMPController.toggle_pause(ctrl)
 
-    assert app._pending_restore_position == 88.0
-    app._begin_playback.assert_called_once_with(app.current_track, is_retry=True)
+    assert ctrl._pending_restore_position == 88.0
+    ctrl.stream_extractor.invalidate_stream.assert_called_once_with(ctrl.current_track.webpage_url)
+    ctrl._begin_playback.assert_called_once_with(ctrl.current_track, is_retry=True)
 
 
 def test_downloader_probes_duration_accurately(tmp_path: Path) -> None:
@@ -289,11 +285,12 @@ def test_downloader_bypasses_truncated_cache(tmp_path: Path) -> None:
         mock_ydl_inst.extract_info.assert_called_once()
 
 
-def test_play_button_re_enabled_on_terminal_error() -> None:
-    from mmp.app import MagicMusicPlayerApp
+def test_controller_sets_error_state_on_terminal_error() -> None:
+    from mmp.controller import MMPController
 
-    app = MagicMock(spec=MagicMusicPlayerApp)
-    app.current_track = Track(
+    ctrl = MagicMock(spec=MMPController)
+    ctrl._is_closed = False
+    ctrl.current_track = Track(
         id="error_track",
         title="Error Song",
         artist="Artist",
@@ -301,25 +298,24 @@ def test_play_button_re_enabled_on_terminal_error() -> None:
         source="YouTube",
         webpage_url="https://youtube.com/watch?v=err",
     )
-    app._current_track_retried = False
-    app._track_retry_count = 3  # retries exhausted
-    app._track_last_retry_pos = 10.0
-    app.player = MagicMock()
-    app.player._last_position = 10.0
-    app.play_button = MagicMock()
-    app._glyph_or = lambda g: "PLAY_GLYPH"
+    ctrl._track_retry_count = 3
+    ctrl._track_last_retry_pos = 10.0
+    ctrl.config_model = MagicMock()
+    ctrl.config_model.stream_retries = 3
+    ctrl.player = MagicMock()
+    ctrl.player._last_position = 10.0
 
-    MagicMusicPlayerApp._on_track_playback_error(app, "Network error")
+    MMPController._on_player_track_error(ctrl, "Network error")
 
-    # Play button must be re-enabled to normal so user can click it to retry
-    app.play_button.configure.assert_called_with(state="normal", text="PLAY_GLYPH")
+    assert ctrl.playback_status == "error"
+    ctrl._emit_playback_state.assert_called_once()
 
 
 def test_toggle_pause_clears_stale_stream_cache_when_idle() -> None:
-    from mmp.app import MagicMusicPlayerApp
+    from mmp.controller import MMPController
 
-    app = MagicMock(spec=MagicMusicPlayerApp)
-    app.current_track = Track(
+    ctrl = MagicMock(spec=MMPController)
+    ctrl.current_track = Track(
         id="idle_track",
         title="Idle Song",
         artist="Artist",
@@ -327,19 +323,17 @@ def test_toggle_pause_clears_stale_stream_cache_when_idle() -> None:
         source="YouTube",
         webpage_url="https://youtube.com/watch?v=idle",
     )
-    app.current_stream_url = "http://stale_url"
-    app.player = MagicMock()
-    app.player._last_position = 45.0
-    app.player.is_idle.return_value = True
-    app.stream_extractor = MagicMock()
-    app.stream_extractor._stream_cache = {"https://youtube.com/watch?v=idle": MagicMock()}
+    ctrl.current_stream_url = "http://stale_url"
+    ctrl.player = MagicMock()
+    ctrl.player._last_position = 45.0
+    ctrl.player.is_idle.return_value = True
+    ctrl.stream_extractor = MagicMock()
 
-    MagicMusicPlayerApp._toggle_pause(app)
+    MMPController.toggle_pause(ctrl)
 
-    # In-memory stream cache must be popped so fresh stream URL is fetched
-    assert "https://youtube.com/watch?v=idle" not in app.stream_extractor._stream_cache
-    assert app._pending_restore_position == 45.0
-    app._begin_playback.assert_called_once_with(app.current_track, is_retry=True)
+    ctrl.stream_extractor.invalidate_stream.assert_called_once_with("https://youtube.com/watch?v=idle")
+    assert ctrl._pending_restore_position == 45.0
+    ctrl._begin_playback.assert_called_once_with(ctrl.current_track, is_retry=True)
 
 
 def test_cached_stream_guarded_against_premature_eof_in_player() -> None:
@@ -368,10 +362,11 @@ def test_cached_stream_guarded_against_premature_eof_in_player() -> None:
 
 
 def test_on_track_finished_evicts_truncated_cache_on_premature_finish() -> None:
-    from mmp.app import MagicMusicPlayerApp
+    from mmp.controller import MMPController
 
-    app = MagicMock(spec=MagicMusicPlayerApp)
-    app.current_track = Track(
+    ctrl = MagicMock(spec=MMPController)
+    ctrl._is_closed = False
+    ctrl.current_track = Track(
         id="yt:truncated_cached",
         title="Poem Track",
         artist="Poet",
@@ -379,17 +374,16 @@ def test_on_track_finished_evicts_truncated_cache_on_premature_finish() -> None:
         source="YouTube",
         webpage_url="https://youtube.com/watch?v=poem",
     )
-    app.current_stream_url = "C:/app/cache/poem.m4a"
-    app.player = MagicMock()
-    app.player._last_position = 45.0  # Ended at 45s of 300s!
-    app.cache_manager = MagicMock()
-    app._sleep_timer_end_of_track = False
+    ctrl.current_stream_url = "C:/app/cache/poem.m4a"
+    ctrl.player = MagicMock()
+    ctrl.player._last_position = 45.0
+    ctrl.cache_manager = MagicMock()
+    ctrl._sleep_timer_end_of_track = False
 
-    MagicMusicPlayerApp._on_track_finished(app)
+    MMPController._on_player_track_end(ctrl)
 
-    # Corrupt/incomplete cached audio must be evicted!
-    app.cache_manager.remove_cached_audio.assert_called_once_with("yt:truncated_cached")
-    app._on_track_playback_error.assert_called_once_with("Stream connection dropped prematurely")
+    ctrl.cache_manager.remove_cached_audio.assert_called_once_with("yt:truncated_cached")
+    ctrl._on_player_track_error.assert_called_once_with("Stream connection dropped prematurely")
 
 
 def test_get_cached_audio_auto_evicts_truncated_cache(tmp_path: Path) -> None:

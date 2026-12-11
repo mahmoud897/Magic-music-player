@@ -72,11 +72,25 @@ class DownloadCancelledError(Exception):
     """Raised internally when a download task is cancelled by the user."""
 
 
-def build_track_stem(track: Track) -> str:
+def build_track_stem(track: Track, template: str = "{artist} - {title}") -> str:
     """Build a deterministic, filesystem-safe filename stem for a Track."""
     safe_title = "".join(c for c in track.title if c.isalnum() or c in " ._- ()[]").strip() or "track"
+    safe_artist = "".join(c for c in track.artist if c.isalnum() or c in " ._- ()[]").strip() or "artist"
+    safe_source = "".join(c for c in track.source if c.isalnum() or c in " ._-").strip() or "source"
     safe_id = "".join(c for c in track.id if c.isalnum() or c in "._-").strip() or "id"
-    return f"{safe_title[:140]} [{safe_id[:48]}]"
+    try:
+        rendered = (template or "{artist} - {title}").format(
+            title=safe_title[:100],
+            artist=safe_artist[:70],
+            source=safe_source[:30],
+            id=safe_id[:48],
+        )
+    except Exception:
+        rendered = f"{safe_artist[:70]} - {safe_title[:100]}"
+    rendered = "".join(c for c in rendered if c.isalnum() or c in " ._- ()[]").strip() or safe_title[:100]
+    if safe_id not in rendered:
+        return f"{rendered[:140]} [{safe_id[:48]}]"
+    return rendered[:180]
 
 
 def _probe_wav_duration(path: Path) -> float | None:
@@ -222,11 +236,24 @@ class DownloadService:
         audio_format: str = "mp3",
         quality_kbps: int = 192,
         cache_manager: AudioCacheManager | None = None,
+        *,
+        filename_template: str = "{artist} - {title}",
+        embed_metadata: bool = True,
+        embed_thumbnail: bool = True,
+        download_lrc_lyrics: bool = False,
+        proxy_url: str = "",
+        cookies_from_browser: str = "none",
     ) -> None:
         self.output_dir = output_dir
         self.audio_format = audio_format
         self.quality_kbps = quality_kbps
         self.cache_manager = cache_manager
+        self.filename_template = filename_template
+        self.embed_metadata = embed_metadata
+        self.embed_thumbnail = embed_thumbnail
+        self.download_lrc_lyrics = download_lrc_lyrics
+        self.proxy_url = proxy_url
+        self.cookies_from_browser = cookies_from_browser
 
     async def download(
         self,
@@ -263,7 +290,7 @@ class DownloadService:
 
         outtmpl = str(self.output_dir / "%(title).180B [%(id)s].%(ext)s")
         if track:
-            stem = build_track_stem(track)
+            stem = build_track_stem(track, self.filename_template)
             out_filename = f"{stem}.{self.audio_format}"
             out_path = self.output_dir / out_filename
             outtmpl = str(self.output_dir / f"{stem}.%(ext)s")
@@ -380,7 +407,19 @@ class DownloadService:
                 )
             )
 
-        options = {
+        postprocessors: list[dict[str, Any]] = [
+            {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": self.audio_format,
+                "preferredquality": str(self.quality_kbps) if self.audio_format not in ("flac", "wav") else "0",
+            },
+        ]
+        if self.embed_metadata:
+            postprocessors.append({"key": "FFmpegMetadata"})
+        if self.embed_thumbnail and self.audio_format in ("mp3", "m4a", "opus", "flac"):
+            postprocessors.append({"key": "EmbedThumbnail"})
+
+        options: dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
             "format": "bestaudio[ext=m4a]/bestaudio[acodec^=opus]/bestaudio/best",
@@ -388,16 +427,14 @@ class DownloadService:
             "noplaylist": True,
             "retries": 10,
             "fragment_retries": 10,
+            "writethumbnail": bool(self.embed_thumbnail and self.audio_format in ("mp3", "m4a", "opus", "flac")),
             "progress_hooks": [hook],
-            "postprocessors": [
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": self.audio_format,
-                    "preferredquality": str(self.quality_kbps),
-                },
-                {"key": "FFmpegMetadata"},
-            ],
+            "postprocessors": postprocessors,
         }
+        if self.proxy_url:
+            options["proxy"] = self.proxy_url
+        if self.cookies_from_browser and self.cookies_from_browser != "none":
+            options["cookiesfrombrowser"] = (self.cookies_from_browser,)
         if (bundled_ffmpeg / "ffmpeg.exe").exists():
             options["ffmpeg_location"] = str(bundled_ffmpeg)
 
@@ -445,8 +482,26 @@ class DownloadService:
                     self.cache_manager.put_file(track.id, res_file)
                 except Exception:
                     pass
+            if track and self.download_lrc_lyrics:
+                self._write_lrc_sidecar(track, res_file)
             return res_file
         return self.output_dir
+
+    def _write_lrc_sidecar(self, track: Track, audio_file: Path) -> None:
+        try:
+            from .lyrics import LyricsService
+
+            data = LyricsService()._fetch_sync(track)
+            if data.synced:
+                lines = []
+                for line in data.synced:
+                    mins, secs = divmod(max(0.0, line.timestamp), 60.0)
+                    lines.append(f"[{int(mins):02d}:{secs:05.2f}]{line.text}")
+                audio_file.with_suffix(".lrc").write_text("\n".join(lines), encoding="utf-8")
+            elif data.plain:
+                audio_file.with_suffix(".txt").write_text(data.plain, encoding="utf-8")
+        except Exception as exc:
+            logger.debug("Optional lyrics sidecar skipped for %s: %s", track.title, exc)
 
     @staticmethod
     def _format_eta(seconds: float | int | None) -> str:
@@ -504,6 +559,14 @@ class DownloadManager:
                 listener(task)
             except Exception as exc:
                 logger.warning("Error notifying download listener: %s", exc)
+
+    def set_max_concurrent(self, max_concurrent: int) -> None:
+        with self._lock:
+            self._max_concurrent = max(1, min(5, int(max_concurrent)))
+        self._process_queue()
+
+    def enqueue_many(self, tracks: list[Track]) -> list[DownloadTask]:
+        return [self.enqueue(track) for track in tracks]
 
     def enqueue(self, track: Track) -> DownloadTask:
         with self._lock:

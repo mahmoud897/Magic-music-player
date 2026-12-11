@@ -148,6 +148,19 @@ class PlaybackQueue:
             self._pos = -1
         return True
 
+    def reorder(self, from_index: int, to_index: int) -> bool:
+        """Move track at play-order index `from_index` to `to_index`, preserving current track."""
+        if not (0 <= from_index < len(self._order)) or not (0 <= to_index < len(self._order)):
+            return False
+        if from_index == to_index:
+            return True
+        current_orig = self._order[self._pos] if 0 <= self._pos < len(self._order) else None
+        item = self._order.pop(from_index)
+        self._order.insert(to_index, item)
+        if current_orig is not None and current_orig in self._order:
+            self._pos = self._order.index(current_orig)
+        return True
+
     def set_shuffle(self, enabled: bool) -> None:
         if enabled == self.shuffle:
             return

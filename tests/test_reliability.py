@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from mmp.app import _set_windows_app_id
+from mmp.platform_win32 import set_windows_app_id as _set_windows_app_id
 from mmp.downloader import DownloadManager, DownloadProgress, DownloadStatus
 from mmp.library import MusicLibrary
 from mmp.logging_config import get_logger, setup_logging
@@ -136,65 +136,3 @@ def test_download_manager_queueing_and_concurrency(tmp_path: Path) -> None:
 def test_windows_app_id_safe() -> None:
     # Must execute safely across platforms
     _set_windows_app_id()
-
-
-def test_theme_cycling_scrollable_frames_and_views(tmp_path: Path) -> None:
-    import subprocess
-    import sys
-
-    src_dir = Path(__file__).resolve().parents[1] / "src"
-    test_code = (
-        "import sys\n"
-        f"sys.path.insert(0, r'{src_dir}')\n"
-        "from pathlib import Path\n"
-        "from unittest.mock import MagicMock\n"
-        "from mmp.models import Track\n"
-        "import mmp.config\n"
-        "import mmp.app\n"
-        f"mmp.config.APP_DIR = Path(r'{tmp_path}')\n"
-        f"mmp.app.APP_DIR = Path(r'{tmp_path}')\n"
-        "mmp.app.AudioPlayer = MagicMock\n"
-        "app = mmp.app.MagicMusicPlayerApp()\n"
-        "app.withdraw()\n"
-        "track1 = Track(id='t1', title='Adele - Hello', artist='Adele', duration=367, source='YouTube', webpage_url='http://1')\n"
-        "app.last_results = [track1]\n"
-        "app._render_search_results()\n"
-        "app.library.set_favorite(track1, True)\n"
-        "app.queue.add(track1)\n"
-        "for _ in range(4):\n"
-        "    app.update_idletasks()\n"
-        "    rf = app.search_view.results_frame\n"
-        "    canvas_bg = rf._parent_canvas.cget('bg')\n"
-        "    frame_bg = rf.master.tk.call(rf._w, 'cget', '-bg')\n"
-        "    row = rf.winfo_children()[0]\n"
-        "    row_bg = row.cget('bg_color')\n"
-        "    row_fg = row.cget('fg_color')\n"
-        "    assert canvas_bg == app.palette.bg, f'{canvas_bg} != {app.palette.bg}'\n"
-        "    assert frame_bg == app.palette.bg, f'{frame_bg} != {app.palette.bg}'\n"
-        "    assert row_bg == app.palette.bg, f'{row_bg} != {app.palette.bg}'\n"
-        "    assert row_fg == app.palette.surface_alt, f'{row_fg} != {app.palette.surface_alt}'\n"
-        "    for page in ('library', 'downloads', 'upnext', 'lyrics', 'search'):\n"
-        "        app.show_page(page)\n"
-        "        app.update_idletasks()\n"
-        "    app._cycle_theme()\n"
-        "app.destroy()\n"
-        "print('THEME_OK')\n"
-    )
-
-    proc = subprocess.run(
-        [sys.executable, "-c", test_code],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    assert proc.returncode == 0, f"Error in theme test: {proc.stderr}\n{proc.stdout}"
-    assert "THEME_OK" in proc.stdout
-
-
-def test_mini_player_class_and_methods() -> None:
-    from mmp.ui.dialogs.mini_player import MiniPlayerWindow
-
-    assert hasattr(MiniPlayerWindow, "update_playback")
-    assert hasattr(MiniPlayerWindow, "restore_main")
-    assert hasattr(MiniPlayerWindow, "_start_drag")
-    assert hasattr(MiniPlayerWindow, "_on_drag")

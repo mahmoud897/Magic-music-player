@@ -277,3 +277,13 @@ def test_net_loopback_bypasses_proxy() -> None:
     remote_opener = build_opener("https://music.youtube.com/test", proxy_url="http://10.0.0.1:8888")
     remote_proxies = [h for h in remote_opener.handlers if isinstance(h, urllib.request.ProxyHandler)]
     assert remote_proxies and remote_proxies[0].proxies.get("https") == "http://10.0.0.1:8888"
+
+
+def test_resolve_webview_storage_dir_prefers_localappdata(tmp_path: Path, monkeypatch) -> None:
+    from mmp.desktop import _resolve_webview_storage_dir
+
+    fake_local = tmp_path / "LocalAppData"
+    monkeypatch.setenv("LOCALAPPDATA", str(fake_local))
+    chosen = _resolve_webview_storage_dir()
+    assert chosen == fake_local / "Voltra" / "webview2"
+    assert chosen.is_dir()

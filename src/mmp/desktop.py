@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -24,6 +26,34 @@ from .platform_win32 import (
 )
 
 logger = get_logger("desktop")
+
+
+def _resolve_webview_storage_dir() -> Path | None:
+    """Pick a guaranteed-writable WebView2 user-data directory.
+
+    Microsoft Edge WebView2 recommends %LOCALAPPDATA% (outside the portable exe
+    folder) to avoid antivirus/sandbox locks and pywebview's WinError 183 bug
+    when os.makedirs runs without exist_ok=True.
+    """
+    candidates: list[Path] = []
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        candidates.append(Path(local_app) / "Voltra" / "webview2")
+    candidates.append(get_app_dir() / "webview2")
+    candidates.append(Path(tempfile.gettempdir()) / "Voltra" / "webview2")
+
+    for candidate in candidates:
+        try:
+            ensure_dir(candidate)
+            c_str = str(candidate)
+            if os.path.exists(c_str) and os.path.isdir(c_str) and os.access(c_str, os.W_OK):
+                probe = candidate / ".wv2_probe"
+                probe.write_text("", encoding="utf-8")
+                probe.unlink(missing_ok=True)
+                return candidate
+        except OSError as exc:
+            logger.debug("WebView2 storage candidate unusable (%s): %s", candidate, exc)
+    return None
 
 
 def run_desktop_app(argv: list[str] | None = None) -> int:
@@ -242,15 +272,26 @@ def run_desktop_app(argv: list[str] | None = None) -> int:
     hotkeys.start()
 
     try:
-        storage_dir = ensure_dir(get_app_dir() / "webview2")
+        storage_dir = _resolve_webview_storage_dir()
         start_kwargs: dict[str, Any] = {
             "gui": "edgechromium",
-            "storage_path": str(storage_dir),
-            "private_mode": False,
+            "private_mode": storage_dir is None,
         }
+        if storage_dir is not None:
+            start_kwargs["storage_path"] = str(storage_dir)
         if icon_path is not None:
             start_kwargs["icon"] = str(icon_path)
-        webview.start(**start_kwargs)
+        try:
+            webview.start(**start_kwargs)
+        except Exception as exc:
+            if "storage path" in str(exc).lower() and not start_kwargs.get("private_mode"):
+                logger.warning("WebView2 storage_path failed (%s); falling back to private_mode=True", exc)
+                fallback_kwargs = dict(start_kwargs)
+                fallback_kwargs.pop("storage_path", None)
+                fallback_kwargs["private_mode"] = True
+                webview.start(**fallback_kwargs)
+            else:
+                raise
     finally:
         hotkeys.stop()
         tray.stop()

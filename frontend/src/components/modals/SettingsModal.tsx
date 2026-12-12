@@ -1,6 +1,8 @@
 import {
   Activity,
+  CheckCircle2,
   Download,
+  ExternalLink,
   FolderOpen,
   Globe,
   HardDrive,
@@ -9,32 +11,36 @@ import {
   Mic2,
   Monitor,
   Palette,
+  RefreshCw,
   RotateCcw,
   Save,
   Search,
   Sliders,
+  Sparkles,
   Trash2,
   Upload,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../../api/client";
 import { useAppStore } from "../../store/useAppStore";
 import type { AppSettings, AudioDevice } from "../../types/mmp";
+import { ConfirmModal } from "./ConfirmModal";
+import { VoltSlider } from "../VoltSlider";
 
 const EQ_LABELS = ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
 
 const SECTIONS = [
-  { id: "appearance", label: "Appearance", icon: Palette, keywords: "theme dark light oled blurple accent density scale rtl" },
-  { id: "audio", label: "Audio & Playback", icon: Headphones, keywords: "device output volume boost normalization speed crossfade quality buffer radio" },
+  { id: "appearance", label: "Appearance", icon: Palette, keywords: "theme dark light oled blurple accent density scale rtl visualizer" },
+  { id: "audio", label: "Audio & Playback", icon: Headphones, keywords: "device output volume boost normalization speed crossfade quality buffer radio autoplay" },
   { id: "eq", label: "10-Band Equalizer", icon: Sliders, keywords: "eq bass treble vocal rock preset custom" },
-  { id: "search", label: "Search & Sources", icon: Search, keywords: "youtube music soundcloud deduplicate shorts live suggestions" },
+  { id: "search", label: "Search & Sources", icon: Search, keywords: "youtube music soundcloud deduplicate shorts live suggestions recent" },
   { id: "playlists", label: "Playlists & Imports", icon: ListMusic, keywords: "spotify deezer apple match studio sync client id secret" },
   { id: "downloads", label: "Downloads & Cache", icon: HardDrive, keywords: "folder mp3 m4a flac opus wav bitrate template lyrics cache" },
-  { id: "desktop", label: "Desktop & Work Mode", icon: Monitor, keywords: "tray minimize boss key media keys low power always on top" },
+  { id: "desktop", label: "Desktop & Work Mode", icon: Monitor, keywords: "tray minimize boss key media keys low power always on top notifications confirm" },
   { id: "lyrics", label: "Lyrics", icon: Mic2, keywords: "karaoke scroll font size timestamps offset" },
-  { id: "network", label: "Network & Advanced", icon: Globe, keywords: "proxy timeout retries cookies browser" },
-  { id: "diagnostics", label: "Diagnostics & Backup", icon: Activity, keywords: "ram memory export import reset config" },
+  { id: "network", label: "Network & Updates", icon: Globe, keywords: "proxy timeout retries cookies browser updates github launch" },
+  { id: "diagnostics", label: "About, Updates & Backup", icon: Activity, keywords: "voltra about version update github license ram memory export import reset config" },
 ];
 
 function Toggle({
@@ -110,21 +116,142 @@ function SelectRow<T extends string | number>({
   );
 }
 
+function DebouncedInput({
+  value,
+  onCommit,
+  type = "text",
+  placeholder,
+  className,
+}: {
+  value: string;
+  onCommit: (next: string) => void;
+  type?: "text" | "password";
+  placeholder?: string;
+  className?: string;
+}) {
+  const [draft, setDraft] = useState(value);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setDraft(value);
+  }, [value]);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  const flush = (nextVal: string) => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    if (nextVal !== value) {
+      onCommit(nextVal);
+    }
+  };
+
+  return (
+    <input
+      type={type}
+      value={draft}
+      placeholder={placeholder}
+      onChange={(e) => {
+        const nextVal = e.target.value;
+        setDraft(nextVal);
+        if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+        timerRef.current = window.setTimeout(() => {
+          timerRef.current = null;
+          if (nextVal !== value) onCommit(nextVal);
+        }, 650);
+      }}
+      onBlur={() => flush(draft)}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          flush(draft);
+          (e.currentTarget as HTMLInputElement).blur();
+        }
+      }}
+      className={className}
+    />
+  );
+}
+
+function SliderRow({
+  label,
+  hint,
+  min,
+  max,
+  step,
+  value,
+  formatLabel,
+  onCommit,
+}: {
+  label: string;
+  hint?: string;
+  min: number;
+  max: number;
+  step: number;
+  value: number;
+  formatLabel: (v: number) => string;
+  onCommit: (v: number) => void;
+}) {
+  const [draft, setDraft] = useState(value);
+
+  useEffect(() => {
+    setDraft(value);
+  }, [value]);
+
+  const commit = (v: number) => {
+    if (v !== value) onCommit(v);
+  };
+
+  return (
+    <div className="rounded-xl bg-[var(--bg-sidebar)] px-4 py-3 flex items-center justify-between gap-4">
+      <div>
+        <div className="text-sm font-medium text-[var(--text-primary)]">
+          {label} ({formatLabel(draft)})
+        </div>
+        {hint ? <div className="text-xs text-[var(--text-muted)]">{hint}</div> : null}
+      </div>
+      <VoltSlider
+        min={min}
+        max={max}
+        step={step}
+        value={draft}
+        active
+        compact
+        ariaLabel={label}
+        onChange={(v) => setDraft(v)}
+        onCommit={() => commit(draft)}
+        className="w-36"
+      />
+    </div>
+  );
+}
+
 export function SettingsModal() {
   const open = useAppStore((s) => s.settingsOpen);
   const section = useAppStore((s) => s.settingsSection);
   const setOpen = useAppStore((s) => s.setSettingsOpen);
   const settings = useAppStore((s) => s.settings);
   const updateSettings = useAppStore((s) => s.updateSettings);
+  const applySettings = useAppStore((s) => s.applySettings);
   const eq = useAppStore((s) => s.eq);
+  const version = useAppStore((s) => s.version);
   const diagnostics = useAppStore((s) => s.diagnostics);
   const refreshDiagnostics = useAppStore((s) => s.refreshDiagnostics);
+  const updateInfo = useAppStore((s) => s.updateInfo);
+  const checkingUpdates = useAppStore((s) => s.checkingUpdates);
+  const checkForUpdates = useAppStore((s) => s.checkForUpdates);
   const addToast = useAppStore((s) => s.addToast);
 
   const [filter, setFilter] = useState("");
   const [devices, setDevices] = useState<AudioDevice[]>([]);
   const [newPresetName, setNewPresetName] = useState("");
   const [localGains, setLocalGains] = useState<number[]>([0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+  const [confirmResetOpen, setConfirmResetOpen] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -189,8 +316,11 @@ export function SettingsModal() {
           })}
         </nav>
 
-        <div className="pt-3 border-t border-[var(--border-subtle)] text-[11px] text-[var(--text-muted)] px-2">
-          Magic Music Player v{diagnostics?.version || "1.0.0"}
+        <div className="flex items-center gap-2 pt-3 border-t border-[var(--border-subtle)] text-[11px] text-[var(--text-muted)] px-2">
+          <img src="/voltra-logo.png" alt="Voltra" className="h-5 w-5 rounded" />
+          <span className="font-semibold text-[var(--text-secondary)]">
+            Voltra v{diagnostics?.version || version || "2.0.0"}
+          </span>
         </div>
       </div>
 
@@ -276,23 +406,16 @@ export function SettingsModal() {
                   onChange={(ui_density) => set({ ui_density })}
                 />
 
-                <div className="rounded-xl bg-[var(--bg-sidebar)] px-4 py-3 flex items-center justify-between gap-4">
-                  <div>
-                    <div className="text-sm font-medium text-[var(--text-primary)]">
-                      UI Scale ({Math.round(settings.ui_scale * 100)}%)
-                    </div>
-                    <div className="text-xs text-[var(--text-muted)]">Zoom interface between 85% and 125%</div>
-                  </div>
-                  <input
-                    type="range"
-                    min={0.85}
-                    max={1.25}
-                    step={0.05}
-                    value={settings.ui_scale}
-                    onChange={(e) => set({ ui_scale: Number(e.target.value) })}
-                    className="discord-range w-40"
-                  />
-                </div>
+                <SliderRow
+                  label="UI Scale"
+                  hint="Zoom interface between 85% and 125%"
+                  min={0.85}
+                  max={1.25}
+                  step={0.05}
+                  value={settings.ui_scale}
+                  formatLabel={(v) => `${Math.round(v * 100)}%`}
+                  onCommit={(ui_scale) => set({ ui_scale })}
+                />
 
                 <SelectRow
                   label="Text Direction (Arabic / English)"
@@ -310,6 +433,12 @@ export function SettingsModal() {
                   hint="Disable for minimal RAM & zero image network usage"
                   checked={settings.show_thumbnails}
                   onChange={(show_thumbnails) => set({ show_thumbnails })}
+                />
+                <Toggle
+                  label="Show Playing Visualizer Bars"
+                  hint="Animated equalizer bars on the currently playing track"
+                  checked={settings.show_visualizer}
+                  onChange={(show_visualizer) => set({ show_visualizer })}
                 />
                 <Toggle
                   label="Reduced Motion"
@@ -366,40 +495,26 @@ export function SettingsModal() {
                   ]}
                   onChange={(volume_step) => set({ volume_step })}
                 />
-                <div className="rounded-xl bg-[var(--bg-sidebar)] px-4 py-3 flex items-center justify-between gap-4">
-                  <div>
-                    <div className="text-sm font-medium text-[var(--text-primary)]">
-                      Soft Fade-In Transition ({settings.crossfade_seconds}s)
-                    </div>
-                    <div className="text-xs text-[var(--text-muted)]">Smooth volume ramp when starting new tracks</div>
-                  </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={8}
-                    step={0.5}
-                    value={settings.crossfade_seconds}
-                    onChange={(e) => set({ crossfade_seconds: Number(e.target.value) })}
-                    className="discord-range w-36"
-                  />
-                </div>
-                <div className="rounded-xl bg-[var(--bg-sidebar)] px-4 py-3 flex items-center justify-between gap-4">
-                  <div>
-                    <div className="text-sm font-medium text-[var(--text-primary)]">
-                      Buffer Readahead ({settings.readahead_seconds}s)
-                    </div>
-                    <div className="text-xs text-[var(--text-muted)]">Pre-buffer audio ahead on unstable networks</div>
-                  </div>
-                  <input
-                    type="range"
-                    min={15}
-                    max={120}
-                    step={5}
-                    value={settings.readahead_seconds}
-                    onChange={(e) => set({ readahead_seconds: Number(e.target.value) })}
-                    className="discord-range w-36"
-                  />
-                </div>
+                <SliderRow
+                  label="Soft Fade-In Transition"
+                  hint="Smooth volume ramp when starting new tracks"
+                  min={0}
+                  max={8}
+                  step={0.5}
+                  value={settings.crossfade_seconds}
+                  formatLabel={(v) => `${v}s`}
+                  onCommit={(crossfade_seconds) => set({ crossfade_seconds })}
+                />
+                <SliderRow
+                  label="Buffer Readahead"
+                  hint="Pre-buffer audio ahead on unstable networks"
+                  min={15}
+                  max={120}
+                  step={5}
+                  value={settings.readahead_seconds}
+                  formatLabel={(v) => `${v}s`}
+                  onCommit={(readahead_seconds) => set({ readahead_seconds })}
+                />
                 <Toggle
                   label="Dynamic Volume Normalization"
                   hint="Keep loudness consistent across tracks"
@@ -421,6 +536,12 @@ export function SettingsModal() {
                   label="Restore Queue & Position on Launch"
                   checked={settings.restore_session}
                   onChange={(restore_session) => set({ restore_session })}
+                />
+                <Toggle
+                  label="Autoplay Restored Track on Launch"
+                  hint="Resume music automatically when opening the app"
+                  checked={settings.autoplay_on_launch}
+                  onChange={(autoplay_on_launch) => set({ autoplay_on_launch })}
                 />
               </>
             ) : null}
@@ -492,8 +613,9 @@ export function SettingsModal() {
                               next[idx] = Number(e.target.value);
                               setLocalGains(next);
                             }}
-                            onMouseUp={() => api.setEq({ gains: localGains }).catch(() => {})}
-                            onTouchEnd={() => api.setEq({ gains: localGains }).catch(() => {})}
+                            onPointerUp={() => api.setEq({ gains: localGains }).catch(() => {})}
+                            onKeyUp={() => api.setEq({ gains: localGains }).catch(() => {})}
+                            onBlur={() => api.setEq({ gains: localGains }).catch(() => {})}
                             style={{ writingMode: "vertical-lr", direction: "rtl" }}
                             className="h-32 w-4 accent-[var(--accent)] cursor-pointer"
                           />
@@ -562,22 +684,24 @@ export function SettingsModal() {
                   ]}
                   onChange={(default_search_source) => set({ default_search_source })}
                 />
-                <div className="rounded-xl bg-[var(--bg-sidebar)] px-4 py-3 flex items-center justify-between gap-4">
-                  <div>
-                    <div className="text-sm font-medium text-[var(--text-primary)]">
-                      Results Per Source ({settings.search_results_per_source})
-                    </div>
-                  </div>
-                  <input
-                    type="range"
-                    min={5}
-                    max={25}
-                    step={1}
-                    value={settings.search_results_per_source}
-                    onChange={(e) => set({ search_results_per_source: Number(e.target.value) })}
-                    className="discord-range w-36"
-                  />
-                </div>
+                <SliderRow
+                  label="Results Per Source"
+                  min={5}
+                  max={25}
+                  step={1}
+                  value={settings.search_results_per_source}
+                  formatLabel={(v) => String(v)}
+                  onCommit={(search_results_per_source) => set({ search_results_per_source })}
+                />
+                <SliderRow
+                  label="Recent Search History Limit"
+                  min={5}
+                  max={30}
+                  step={1}
+                  value={settings.max_recent_searches}
+                  formatLabel={(v) => `${v} items`}
+                  onCommit={(max_recent_searches) => set({ max_recent_searches })}
+                />
                 <Toggle
                   label="Smart Deduplication"
                   hint="Merge duplicate copies across YT / YT Music / SoundCloud"
@@ -601,6 +725,7 @@ export function SettingsModal() {
                 />
                 <Toggle
                   label="Quick Play First Result on Enter"
+                  hint="Immediately start playing the top match when pressing Enter in Search"
                   checked={settings.quick_play_on_enter}
                   onChange={(quick_play_on_enter) => set({ quick_play_on_enter })}
                 />
@@ -621,6 +746,16 @@ export function SettingsModal() {
                   ]}
                   onChange={(playlist_match_strategy) => set({ playlist_match_strategy })}
                 />
+                <SelectRow
+                  label="Imported Playlist Auto-Sync"
+                  hint="Refresh external playlists automatically in background on app launch"
+                  value={settings.playlist_auto_sync}
+                  options={[
+                    { value: "manual", label: "Manual Only" },
+                    { value: "on_launch", label: "Sync All on Launch" },
+                  ]}
+                  onChange={(playlist_auto_sync) => set({ playlist_auto_sync })}
+                />
                 <Toggle
                   label="Prefer Studio Audio Versions"
                   hint="Penalize live recordings, karaoke, nightcore & slowed remixes"
@@ -633,22 +768,22 @@ export function SettingsModal() {
                       Optional Spotify API Credentials (for 100+ track playlists)
                     </div>
                     <div className="text-xs text-[var(--text-muted)]">
-                      Public Spotify links work automatically with zero login. Add a free Spotify Developer App Client ID & Secret only if you import huge playlists over 100 tracks.
+                      Public Spotify links work automatically with zero login (up to 100 tracks). Add a free Spotify Developer App Client ID & Secret to import unlimited tracks.
                     </div>
                   </div>
-                  <input
+                  <DebouncedInput
                     type="text"
                     value={settings.spotify_client_id}
-                    onChange={(e) => set({ spotify_client_id: e.target.value })}
+                    onCommit={(spotify_client_id) => set({ spotify_client_id })}
                     placeholder="Spotify Client ID (optional)"
-                    className="w-full rounded-lg bg-[var(--bg-input)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none ring-1 ring-[var(--border-subtle)]"
+                    className="w-full rounded-lg bg-[var(--bg-input)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none ring-1 ring-[var(--border-subtle)] focus:ring-[var(--accent)]"
                   />
-                  <input
+                  <DebouncedInput
                     type="password"
                     value={settings.spotify_client_secret}
-                    onChange={(e) => set({ spotify_client_secret: e.target.value })}
+                    onCommit={(spotify_client_secret) => set({ spotify_client_secret })}
                     placeholder="Spotify Client Secret (optional)"
-                    className="w-full rounded-lg bg-[var(--bg-input)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none ring-1 ring-[var(--border-subtle)]"
+                    className="w-full rounded-lg bg-[var(--bg-input)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none ring-1 ring-[var(--border-subtle)] focus:ring-[var(--accent)]"
                   />
                 </div>
               </>
@@ -659,11 +794,11 @@ export function SettingsModal() {
                 <div className="rounded-xl bg-[var(--bg-sidebar)] p-4 space-y-2">
                   <div className="text-sm font-medium text-[var(--text-primary)]">Download Folder</div>
                   <div className="flex items-center gap-2">
-                    <input
+                    <DebouncedInput
                       type="text"
                       value={settings.download_dir}
-                      onChange={(e) => set({ download_dir: e.target.value })}
-                      className="flex-1 rounded-lg bg-[var(--bg-input)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none ring-1 ring-[var(--border-subtle)]"
+                      onCommit={(download_dir) => set({ download_dir })}
+                      className="flex-1 rounded-lg bg-[var(--bg-input)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none ring-1 ring-[var(--border-subtle)] focus:ring-[var(--accent)]"
                     />
                     <button
                       type="button"
@@ -705,11 +840,11 @@ export function SettingsModal() {
                     <div className="text-sm font-medium text-[var(--text-primary)]">Filename Template</div>
                     <div className="text-xs text-[var(--text-muted)]">Tokens: {"{artist}"}, {"{title}"}, {"{source}"}, {"{id}"}</div>
                   </div>
-                  <input
+                  <DebouncedInput
                     type="text"
                     value={settings.download_filename_template}
-                    onChange={(e) => set({ download_filename_template: e.target.value })}
-                    className="w-48 rounded-lg bg-[var(--bg-input)] px-3 py-1.5 text-xs text-[var(--text-primary)] outline-none ring-1 ring-[var(--border-subtle)]"
+                    onCommit={(download_filename_template) => set({ download_filename_template })}
+                    className="w-48 rounded-lg bg-[var(--bg-input)] px-3 py-1.5 text-xs text-[var(--text-primary)] outline-none ring-1 ring-[var(--border-subtle)] focus:ring-[var(--accent)]"
                   />
                 </div>
                 <SelectRow
@@ -735,25 +870,16 @@ export function SettingsModal() {
                   onChange={(enable_stream_cache) => set({ enable_stream_cache })}
                 />
                 <div className="rounded-xl bg-[var(--bg-sidebar)] p-4 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <div className="text-sm font-medium text-[var(--text-primary)]">
-                        Cache Limit ({settings.cache_max_mb} MB)
-                      </div>
-                      <div className="text-xs text-[var(--text-muted)]">
-                        Used: {diagnostics?.audio_cache_mb ?? 0} MB audio · {diagnostics?.thumb_cache_mb ?? 0} MB thumbnails
-                      </div>
-                    </div>
-                    <input
-                      type="range"
-                      min={128}
-                      max={10240}
-                      step={128}
-                      value={settings.cache_max_mb}
-                      onChange={(e) => set({ cache_max_mb: Number(e.target.value) })}
-                      className="discord-range w-36"
-                    />
-                  </div>
+                  <SliderRow
+                    label="Cache Limit"
+                    hint={`Used: ${diagnostics?.audio_cache_mb ?? 0} MB audio · ${diagnostics?.thumb_cache_mb ?? 0} MB thumbnails`}
+                    min={128}
+                    max={10240}
+                    step={128}
+                    value={settings.cache_max_mb}
+                    formatLabel={(v) => `${v} MB`}
+                    onCommit={(cache_max_mb) => set({ cache_max_mb })}
+                  />
                   <div className="flex flex-wrap gap-2">
                     {(["audio", "thumbs", "search", "all"] as const).map((target) => (
                       <button
@@ -787,6 +913,12 @@ export function SettingsModal() {
                   onChange={(minimize_to_tray) => set({ minimize_to_tray })}
                 />
                 <Toggle
+                  label="Start Minimized to Tray"
+                  hint="Launch silently in the background on startup"
+                  checked={settings.start_minimized}
+                  onChange={(start_minimized) => set({ start_minimized })}
+                />
+                <Toggle
                   label="Always on Top"
                   checked={settings.always_on_top}
                   onChange={(always_on_top) => set({ always_on_top })}
@@ -804,14 +936,29 @@ export function SettingsModal() {
                   onChange={(boss_key_enabled) => set({ boss_key_enabled })}
                 />
                 <div className="rounded-xl bg-[var(--bg-sidebar)] px-4 py-3 flex items-center justify-between gap-4">
-                  <div className="text-sm font-medium text-[var(--text-primary)]">Boss Key Shortcut</div>
-                  <input
+                  <div>
+                    <div className="text-sm font-medium text-[var(--text-primary)]">Boss Key Shortcut</div>
+                    <div className="text-xs text-[var(--text-muted)]">Press Enter or click away to apply</div>
+                  </div>
+                  <DebouncedInput
                     type="text"
                     value={settings.boss_key_shortcut}
-                    onChange={(e) => set({ boss_key_shortcut: e.target.value })}
-                    className="w-40 rounded-lg bg-[var(--bg-input)] px-3 py-1.5 text-xs text-[var(--text-primary)] outline-none ring-1 ring-[var(--border-subtle)]"
+                    onCommit={(boss_key_shortcut) => set({ boss_key_shortcut })}
+                    className="w-40 rounded-lg bg-[var(--bg-input)] px-3 py-1.5 text-xs text-[var(--text-primary)] outline-none ring-1 ring-[var(--border-subtle)] focus:ring-[var(--accent)]"
                   />
                 </div>
+                <Toggle
+                  label="Confirm Before Clearing Queue"
+                  hint="Ask for confirmation when clearing a multi-track queue"
+                  checked={settings.confirm_clear_queue}
+                  onChange={(confirm_clear_queue) => set({ confirm_clear_queue })}
+                />
+                <Toggle
+                  label="Show Toast Notifications"
+                  hint="Show info & success popups (critical errors always appear)"
+                  checked={settings.notifications_enabled}
+                  onChange={(notifications_enabled) => set({ notifications_enabled })}
+                />
                 <Toggle
                   label="Low-Power Mode (Work Laptop)"
                   hint="Reduces UI refresh rate and disables animations for minimal CPU & battery"
@@ -852,14 +999,14 @@ export function SettingsModal() {
                 <div className="rounded-xl bg-[var(--bg-sidebar)] p-4 space-y-2">
                   <div className="text-sm font-medium text-[var(--text-primary)]">HTTP / SOCKS5 Proxy URL</div>
                   <div className="text-xs text-[var(--text-muted)]">
-                    Useful on corporate networks (e.g. http://127.0.0.1:8080 or socks5://127.0.0.1:1080)
+                    Applies to search, audio streaming, caching, downloads & lyrics (e.g. http://127.0.0.1:8080)
                   </div>
-                  <input
+                  <DebouncedInput
                     type="text"
                     value={settings.proxy_url}
-                    onChange={(e) => set({ proxy_url: e.target.value })}
+                    onCommit={(proxy_url) => set({ proxy_url })}
                     placeholder="Leave empty for direct connection"
-                    className="w-full rounded-lg bg-[var(--bg-input)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none ring-1 ring-[var(--border-subtle)]"
+                    className="w-full rounded-lg bg-[var(--bg-input)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none ring-1 ring-[var(--border-subtle)] focus:ring-[var(--accent)]"
                   />
                 </div>
                 <SelectRow
@@ -886,11 +1033,104 @@ export function SettingsModal() {
                   ]}
                   onChange={(cookies_from_browser) => set({ cookies_from_browser })}
                 />
+                <Toggle
+                  label="Check for Updates on Launch"
+                  hint="Automatically check GitHub Releases for newer Voltra versions in the background"
+                  checked={settings.check_updates_on_launch !== false}
+                  onChange={(check_updates_on_launch) => set({ check_updates_on_launch })}
+                />
               </>
             ) : null}
 
             {section === "diagnostics" ? (
               <div className="space-y-4">
+                {/* Voltra Brand & GitHub Releases Update Card */}
+                <div className="rounded-2xl bg-gradient-to-br from-[var(--accent)]/15 via-[var(--bg-sidebar)] to-[var(--bg-rail)] p-4 border border-[var(--border-subtle)] space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      <img
+                        src="/voltra-logo.png"
+                        alt="Voltra"
+                        className="h-12 w-12 rounded-xl shadow-md ring-1 ring-white/10"
+                      />
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <span className="text-base font-extrabold tracking-tight text-[var(--text-primary)]">
+                            Voltra
+                          </span>
+                          <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-bold text-[var(--accent)]">
+                            v{diagnostics?.version || version || "2.0.0"}
+                          </span>
+                        </div>
+                        <div className="text-xs text-[var(--text-muted)]">
+                          Built by Mahmoud · Voltra · MIT License
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={checkingUpdates}
+                        onClick={() => checkForUpdates(true)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-60 cursor-pointer"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdates ? "animate-spin" : ""}`} />
+                        {checkingUpdates ? "Checking..." : "Check for Updates"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          api
+                            .openExternalUrl("https://github.com/mahmoud897/Magic-music-player")
+                            .catch(() => {})
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--bg-rail)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" /> GitHub
+                      </button>
+                    </div>
+                  </div>
+
+                  {updateInfo ? (
+                    updateInfo.error ? (
+                      <div className="rounded-lg bg-[var(--danger)]/10 px-3 py-2 text-xs text-[var(--danger)]">
+                        Update check failed: {updateInfo.error}
+                      </div>
+                    ) : updateInfo.update_available ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--accent)]/15 border border-[var(--accent)]/30 px-3 py-2.5">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--text-primary)]">
+                            <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
+                            Voltra v{updateInfo.latest_version} is available!
+                          </div>
+                          {updateInfo.release_notes ? (
+                            <p className="mt-0.5 line-clamp-2 text-[11px] text-[var(--text-secondary)]">
+                              {updateInfo.release_notes}
+                            </p>
+                          ) : null}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            api
+                              .openExternalUrl(updateInfo.download_url || updateInfo.release_url)
+                              .catch(() => {})
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] cursor-pointer shrink-0"
+                        >
+                          <Download className="h-3.5 w-3.5" /> Download v{updateInfo.latest_version}
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-1.5 text-xs text-[var(--success)]">
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        You&apos;re running the latest release (v{updateInfo.current_version}).
+                      </div>
+                    )
+                  ) : null}
+                </div>
+
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
                   <div className="rounded-xl bg-[var(--bg-sidebar)] p-3">
                     <div className="text-xs text-[var(--text-muted)]">Backend RAM</div>
@@ -924,11 +1164,20 @@ export function SettingsModal() {
                   <button
                     type="button"
                     onClick={() => {
-                      const blob = new Blob([JSON.stringify(settings, null, 2)], { type: "application/json" });
+                      const hadSecret = Boolean(settings.spotify_client_secret);
+                      const safeExport = { ...settings, spotify_client_secret: "" };
+                      const blob = new Blob([JSON.stringify(safeExport, null, 2)], { type: "application/json" });
                       const a = document.createElement("a");
                       a.href = URL.createObjectURL(blob);
-                      a.download = "mmp-settings.json";
+                      a.download = "voltra-settings.json";
                       a.click();
+                      URL.revokeObjectURL(a.href);
+                      addToast(
+                        hadSecret
+                          ? "Exported settings JSON (Spotify Client Secret omitted for security)"
+                          : "Exported settings JSON",
+                        "success"
+                      );
                     }}
                     className="flex items-center gap-1.5 rounded-lg bg-[var(--bg-sidebar)] px-3 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
                   >
@@ -938,10 +1187,17 @@ export function SettingsModal() {
                   <button
                     type="button"
                     onClick={async () => {
-                      const res = await api.pickFile();
-                      if (res?.content) {
-                        await api.importSettingsJson(res.content);
-                        addToast("Imported settings successfully", "success");
+                      try {
+                        const res = await api.pickFile();
+                        if (res?.content) {
+                          const imported = await api.importSettingsJson(res.content);
+                          if (imported?.settings) {
+                            applySettings(imported.settings);
+                          }
+                          addToast("Imported settings successfully", "success");
+                        }
+                      } catch (err: any) {
+                        addToast(err?.message || "Invalid settings JSON file", "error");
                       }
                     }}
                     className="flex items-center gap-1.5 rounded-lg bg-[var(--bg-sidebar)] px-3 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
@@ -951,10 +1207,7 @@ export function SettingsModal() {
 
                   <button
                     type="button"
-                    onClick={async () => {
-                      await api.resetSettings();
-                      addToast("Settings reset to defaults", "info");
-                    }}
+                    onClick={() => setConfirmResetOpen(true)}
                     className="flex items-center gap-1.5 rounded-lg bg-[var(--danger)]/15 px-3 py-2 text-xs font-semibold text-[var(--danger)] hover:bg-[var(--danger)] hover:text-white cursor-pointer"
                   >
                     <RotateCcw className="h-3.5 w-3.5" /> Reset to Defaults
@@ -965,6 +1218,20 @@ export function SettingsModal() {
           </div>
         </div>
       </div>
+
+      <ConfirmModal
+        open={confirmResetOpen}
+        title="Reset All Settings to Defaults?"
+        message="This will reset your theme, audio preferences, EQ, shortcuts, proxy, and Spotify API keys back to defaults. Your playlists, favorites, and downloads will be kept."
+        confirmLabel="Reset Settings"
+        onCancel={() => setConfirmResetOpen(false)}
+        onConfirm={async () => {
+          setConfirmResetOpen(false);
+          const res = await api.resetSettings();
+          if (res?.settings) applySettings(res.settings);
+          addToast("Settings reset to defaults", "info");
+        }}
+      />
     </div>
   );
 }

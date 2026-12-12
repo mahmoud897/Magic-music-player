@@ -1,7 +1,9 @@
 [project]
-name = "magic-music-player-mmp"
-version = "1.0.0"
-description = "Ultra-lightweight desktop music search, streaming, playlist, and download app."
+name = "voltra-music-player"
+version = "2.0.0"
+description = "Voltra — Fast, ad-free desktop music player with multi-source search, playlist import, 10-band EQ, lyrics, local library, and offline downloads."
+license = { text = "MIT" }
+authors = [{ name = "Mahmoud (Voltra)" }]
 requires-python = ">=3.10"
 dependencies = [
     "pywebview>=5.3",
@@ -19,6 +21,7 @@ dev = [
 ]
 
 [project.scripts]
+voltra = "mmp.app:main"
 mmp = "mmp.app:main"
 
 [tool.pytest.ini_options]

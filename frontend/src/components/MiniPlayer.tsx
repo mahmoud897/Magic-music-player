@@ -1,7 +1,10 @@
-import { Maximize2, Music2, Pause, Play, SkipBack, SkipForward, Volume2, VolumeX } from "lucide-react";
-import { api, thumbProxyUrl } from "../api/client";
+import { Maximize2, Pause, Play, SkipBack, SkipForward, Volume2, VolumeX } from "lucide-react";
+import { api } from "../api/client";
 import { useAppStore } from "../store/useAppStore";
 import { formatDuration } from "../utils/format";
+import { TrackArtwork } from "./TrackArtwork";
+import { VoltBoltLoader } from "./VoltEffects";
+import { VoltSlider } from "./VoltSlider";
 
 export function MiniPlayer() {
   const playback = useAppStore((s) => s.playback);
@@ -9,19 +12,15 @@ export function MiniPlayer() {
   const track = playback.track;
   const duration = playback.duration || track?.duration || 0;
   const pct = duration > 0 ? Math.min(100, (playback.position / duration) * 100) : 0;
-  const thumbSrc = settings?.show_thumbnails !== false ? thumbProxyUrl(track?.thumbnail_url) : null;
+  const showThumbs = settings?.show_thumbnails !== false;
+  const isBusy = playback.status === "loading" || playback.status === "resolving";
+  const isPlaying = playback.status === "playing" && !playback.paused;
 
   return (
     <div className="flex h-screen w-screen flex-col justify-between bg-[var(--bg-player)] p-3 select-none">
       <div className="flex items-center gap-3">
         <div className="h-12 w-12 shrink-0 overflow-hidden rounded-lg bg-[var(--bg-rail)]">
-          {thumbSrc ? (
-            <img src={thumbSrc} alt="" className="h-full w-full object-cover" />
-          ) : (
-            <div className="flex h-full w-full items-center justify-center text-[var(--text-muted)]">
-              <Music2 className="h-5 w-5" />
-            </div>
-          )}
+          <TrackArtwork url={track?.thumbnail_url} enabled={showThumbs} iconClassName="h-5 w-5" />
         </div>
 
         <div className="min-w-0 flex-1">
@@ -29,7 +28,7 @@ export function MiniPlayer() {
             {track ? track.title : "Nothing playing"}
           </div>
           <div dir="auto" className="truncate text-xs text-[var(--text-muted)]">
-            {track ? `${track.artist} · ${formatDuration(playback.position)} / ${formatDuration(duration)}` : "Magic Music Player"}
+            {track ? `${track.artist} · ${formatDuration(playback.position)} / ${formatDuration(duration)}` : "Voltra"}
           </div>
         </div>
 
@@ -44,11 +43,17 @@ export function MiniPlayer() {
       </div>
 
       {/* Progress Bar */}
-      <div className="h-1 w-full overflow-hidden rounded-full bg-[var(--bg-rail)]">
-        <div
-          className="h-full bg-[var(--accent)] transition-all duration-200"
-          style={{ width: `${pct}%` }}
-        />
+      <div className="relative h-1 w-full overflow-hidden rounded-full bg-white/12">
+        {isBusy ? (
+          <div className="volt-loading-beam" />
+        ) : (
+          <div
+            className={`h-full rounded-full bg-[var(--accent)] transition-all duration-200 ${
+              isPlaying ? "volt-current-sheen" : ""
+            }`}
+            style={{ width: `${pct}%` }}
+          />
+        )}
       </div>
 
       {/* Controls */}
@@ -64,9 +69,17 @@ export function MiniPlayer() {
           <button
             type="button"
             onClick={() => api.togglePause().catch(() => {})}
-            className="flex h-7 w-7 items-center justify-center rounded-full bg-[var(--accent)] text-white cursor-pointer"
+            className={`flex h-7 w-7 items-center justify-center rounded-full bg-[var(--accent)] text-white cursor-pointer ${
+              isBusy ? "volt-ring-pulse" : ""
+            }`}
           >
-            {playback.paused ? <Play className="h-3.5 w-3.5 fill-current" /> : <Pause className="h-3.5 w-3.5 fill-current" />}
+            {isBusy ? (
+              <VoltBoltLoader className="h-3.5 w-3.5" />
+            ) : playback.paused ? (
+              <Play className="h-3.5 w-3.5 fill-current" />
+            ) : (
+              <Pause className="h-3.5 w-3.5 fill-current" />
+            )}
           </button>
           <button
             type="button"
@@ -89,13 +102,17 @@ export function MiniPlayer() {
               <Volume2 className="h-3.5 w-3.5" />
             )}
           </button>
-          <input
-            type="range"
+          <VoltSlider
             min={0}
             max={settings?.max_volume ?? 100}
+            step={1}
             value={playback.muted ? 0 : playback.volume}
-            onChange={(e) => api.setVolume(Number(e.target.value)).catch(() => {})}
-            className="discord-range w-20"
+            active={!playback.muted && playback.volume > 0}
+            boostThreshold={100}
+            compact
+            ariaLabel="Volume"
+            onChange={(v) => api.setVolume(v).catch(() => {})}
+            className="w-20"
           />
         </div>
       </div>

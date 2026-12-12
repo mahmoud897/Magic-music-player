@@ -191,6 +191,29 @@ class PlaybackQueue:
         self.repeat_mode = cycle[(cycle.index(self.repeat_mode) + 1) % len(cycle)]
         return self.repeat_mode
 
+    def load_tracks(
+        self,
+        tracks: list[Track],
+        current_index: int = 0,
+        *,
+        apply_shuffle: bool = True,
+    ) -> Track | None:
+        """Replace queue contents cleanly without scrambling current_index when shuffle is enabled."""
+        self.clear()
+        if not tracks:
+            return None
+        self._tracks = list(tracks)
+        idx = max(0, min(len(tracks) - 1, int(current_index)))
+        if apply_shuffle and self.shuffle and len(tracks) > 1:
+            rest = [i for i in range(len(tracks)) if i != idx]
+            self._rng.shuffle(rest)
+            self._order = [idx] + rest
+            self._pos = 0
+        else:
+            self._order = list(range(len(tracks)))
+            self._pos = idx
+        return self.current
+
     def clear(self) -> None:
         self._tracks.clear()
         self._order.clear()

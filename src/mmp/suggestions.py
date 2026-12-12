@@ -8,6 +8,7 @@ from collections import OrderedDict
 from typing import Any
 
 from .logging_config import get_logger
+from .net import open_url
 
 logger = get_logger("suggestions")
 
@@ -17,8 +18,9 @@ SUGGEST_URL = "https://suggestqueries.google.com/complete/search?client=firefox&
 class SuggestionService:
     """Fetches fast real-time search suggestions for music tracks and artists."""
 
-    def __init__(self, cache_size: int = 64) -> None:
+    def __init__(self, cache_size: int = 64, proxy_url: str = "") -> None:
         self.cache_size = cache_size
+        self.proxy_url = proxy_url
         self._cache: OrderedDict[str, list[str]] = OrderedDict()
 
     def _get_cached(self, query: str) -> list[str] | None:
@@ -54,7 +56,7 @@ class SuggestionService:
         }
         try:
             req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=2.0) as resp:
+            with open_url(req, timeout=2.5, proxy_url=self.proxy_url) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
                 if isinstance(data, list) and len(data) >= 2 and isinstance(data[1], list):
                     results = [str(item) for item in data[1][:max_results]]

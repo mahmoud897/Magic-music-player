@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from .cache_manager import is_manifest_stream_url
 from .logging_config import get_logger
+from .net import open_url
 
 logger = get_logger("stream_proxy")
 
@@ -209,7 +210,7 @@ def _make_handler(proxy: LocalStreamProxy) -> type[http.server.BaseHTTPRequestHa
             headers.setdefault("User-Agent", _DEFAULT_USER_AGENT)
             req = urllib.request.Request(entry.url, headers=headers, method="GET" if send_body else "HEAD")
             try:
-                with urllib.request.urlopen(req, timeout=15.0) as resp:
+                with open_url(req, timeout=15.0, proxy_url=proxy.proxy_url) as resp:
                     status = getattr(resp, "status", 200) or 200
                     ctype = resp.headers.get("Content-Type") or entry.content_type
                     clen = resp.headers.get("Content-Length")
@@ -253,7 +254,7 @@ def _make_handler(proxy: LocalStreamProxy) -> type[http.server.BaseHTTPRequestHa
                 for attempt in range(3):
                     try:
                         req = urllib.request.Request(entry.url, headers=headers)
-                        with urllib.request.urlopen(req, timeout=15.0) as resp:
+                        with open_url(req, timeout=15.0, proxy_url=proxy.proxy_url) as resp:
                             status = getattr(resp, "status", None)
                             if status == 200:
                                 # Server ignored Range; fast-forward to `cur` and stream up to `end`
@@ -299,9 +300,10 @@ def _make_handler(proxy: LocalStreamProxy) -> type[http.server.BaseHTTPRequestHa
 class LocalStreamProxy:
     """Loopback HTTP server translating open/seek reads into fast bounded HTTP Range requests."""
 
-    def __init__(self, *, max_entries: int = 32, chunk_size: int = DEFAULT_PROXY_CHUNK_SIZE) -> None:
+    def __init__(self, *, max_entries: int = 32, chunk_size: int = DEFAULT_PROXY_CHUNK_SIZE, proxy_url: str = "") -> None:
         self._chunk_size = max(256 * 1024, chunk_size)
         self._max_entries = max(4, max_entries)
+        self.proxy_url = proxy_url
         self._lock = threading.RLock()
         self._entries: OrderedDict[str, _RegisteredStream] = OrderedDict()
         self._server: _QuietThreadingHTTPServer | None = None
@@ -394,7 +396,7 @@ class LocalStreamProxy:
             headers["Range"] = f"bytes=0-{probe_end}"
             req = urllib.request.Request(entry.url, headers=headers)
             try:
-                with urllib.request.urlopen(req, timeout=15.0) as resp:
+                with open_url(req, timeout=15.0, proxy_url=self.proxy_url) as resp:
                     status = getattr(resp, "status", None)
                     ctype = resp.headers.get("Content-Type")
                     if ctype:

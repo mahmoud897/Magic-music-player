@@ -21,6 +21,7 @@ export function SearchView() {
   const [showSuggest, setShowSuggest] = useState(false);
 
   const [sourceFilter, setSourceFilter] = useState<string>(settings?.default_search_source || "all");
+  const [fetchedSource, setFetchedSource] = useState<string>("all");
   const [searchType, setSearchType] = useState<string>("all");
   const [durationFilter, setDurationFilter] = useState<string>("any");
   const [sortBy, setSortBy] = useState<string>("relevance");
@@ -32,6 +33,12 @@ export function SearchView() {
   useEffect(() => {
     setInput(searchQuery);
   }, [searchQuery]);
+
+  useEffect(() => {
+    if (!searchQuery && settings?.default_search_source) {
+      setSourceFilter(settings.default_search_source);
+    }
+  }, [settings?.default_search_source, searchQuery]);
 
   useEffect(() => {
     const clean = input.trim();
@@ -48,16 +55,29 @@ export function SearchView() {
     return () => window.clearTimeout(timer);
   }, [input, settings?.search_suggestions]);
 
-  const executeSearch = (q: string, refresh = false, nextPage = 1, overrideSource?: string) => {
+  const executeSearch = (
+    q: string,
+    refresh = false,
+    nextPage = 1,
+    overrideSource?: string,
+    autoPlayFirst = false
+  ) => {
+    const targetSource = overrideSource ?? sourceFilter;
     setShowSuggest(false);
     setPage(nextPage);
-    runSearch(q, refresh, {
-      source: overrideSource ?? sourceFilter,
-      search_type: searchType,
-      duration_filter: durationFilter,
-      sort_by: sortBy,
-      page: nextPage,
-    });
+    setFetchedSource(targetSource);
+    runSearch(
+      q,
+      refresh,
+      {
+        source: targetSource,
+        search_type: searchType,
+        duration_filter: durationFilter,
+        sort_by: sortBy,
+        page: nextPage,
+      },
+      autoPlayFirst
+    );
   };
 
   // Client-side source pill narrowing if results already loaded
@@ -79,7 +99,7 @@ export function SearchView() {
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            executeSearch(input, false, 1);
+            executeSearch(input, false, 1, undefined, Boolean(settings?.quick_play_on_enter));
           }}
           className="relative flex items-center gap-2"
         >
@@ -202,7 +222,10 @@ export function SearchView() {
                   type="button"
                   onClick={() => {
                     setSourceFilter(tab.id);
-                    if (searchQuery && searchResults.length === 0) {
+                    if (!searchQuery) return;
+                    // Re-query backend whenever switching away from a narrowed search or when results are empty.
+                    const alreadyHasSource = fetchedSource === "all" || fetchedSource === tab.id;
+                    if (!alreadyHasSource || searchResults.length === 0) {
                       executeSearch(searchQuery, false, 1, tab.id);
                     }
                   }}

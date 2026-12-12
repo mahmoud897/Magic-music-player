@@ -11,6 +11,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from .logging_config import get_logger
+from .net import open_url
 
 if TYPE_CHECKING:
     from .models import Track
@@ -80,8 +81,10 @@ def parse_lrc(lrc_text: str) -> list[LyricLine]:
 class LyricsService:
     """Fetches real-time synchronized karaoke lyrics from LRCLIB."""
 
-    def __init__(self, max_cache_size: int = 64) -> None:
+    def __init__(self, max_cache_size: int = 64, proxy_url: str = "", timeout_sec: float = 5.0) -> None:
         self.max_cache_size = max(1, max_cache_size)
+        self.proxy_url = proxy_url
+        self.timeout_sec = max(2.0, float(timeout_sec))
         self._cache: OrderedDict[str, LyricsData] = OrderedDict()
         self._inflight: dict[str, asyncio.Task[LyricsData]] = {}
 
@@ -129,7 +132,7 @@ class LyricsService:
         )
 
         try:
-            with urllib.request.urlopen(req, timeout=4.0) as resp:
+            with open_url(req, timeout=self.timeout_sec, proxy_url=self.proxy_url) as resp:
                 if resp.status == 200:
                     payload = json.loads(resp.read().decode("utf-8"))
                     synced_raw = payload.get("syncedLyrics")
@@ -150,7 +153,7 @@ class LyricsService:
             },
         )
         try:
-            with urllib.request.urlopen(search_req, timeout=4.0) as resp:
+            with open_url(search_req, timeout=self.timeout_sec, proxy_url=self.proxy_url) as resp:
                 if resp.status == 200:
                     results = json.loads(resp.read().decode("utf-8"))
                     if isinstance(results, list) and results:

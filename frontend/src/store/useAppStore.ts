@@ -14,6 +14,7 @@ import type {
   ProviderStatus,
   QueueState,
   Track,
+  UpdateInfo,
 } from "../types/mmp";
 
 export interface ToastItem {
@@ -93,6 +94,9 @@ interface AppStore {
   localFolders: LocalFolder[];
   localTracks: Track[];
   diagnostics: Diagnostics | null;
+  updateInfo: UpdateInfo | null;
+  checkingUpdates: boolean;
+  updateBannerHidden: boolean;
 
   miniPlayer: boolean;
   alwaysOnTop: boolean;
@@ -120,11 +124,19 @@ interface AppStore {
   addToast: (message: string, level?: "info" | "success" | "error") => void;
   removeToast: (id: string) => void;
 
-  runSearch: (query: string, refresh?: boolean, options?: Record<string, unknown>) => Promise<void>;
+  runSearch: (
+    query: string,
+    refresh?: boolean,
+    options?: Record<string, unknown>,
+    autoPlayFirst?: boolean
+  ) => Promise<void>;
   loadPlaylistDetail: (playlistId: string) => Promise<void>;
   refreshLyrics: () => Promise<void>;
   refreshDiagnostics: () => Promise<void>;
+  checkForUpdates: (force?: boolean) => Promise<UpdateInfo | null>;
+  dismissUpdate: (skipPermanently?: boolean) => Promise<void>;
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
+  applySettings: (next: AppSettings) => void;
 }
 
 const DEFAULT_PLAYBACK: PlaybackState = {
@@ -144,11 +156,12 @@ const DEFAULT_PLAYBACK: PlaybackState = {
 
 let wsInstance: WebSocket | null = null;
 let reconnectTimer: number | null = null;
+let activeSearchReqId = 0;
 
 export const useAppStore = create<AppStore>((set, get) => ({
   connected: false,
   hydrated: false,
-  version: "1.0.0",
+  version: "2.0.0",
   route: { view: "home" },
   rightPanel: "queue",
 
@@ -177,6 +190,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
   localFolders: [],
   localTracks: [],
   diagnostics: null,
+  updateInfo: null,
+  checkingUpdates: false,
+  updateBannerHidden: false,
 
   miniPlayer: false,
   alwaysOnTop: false,
@@ -226,7 +242,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
           applyThemeToDom(payload.settings);
           set({
             hydrated: true,
-            version: payload.version || "1.0.0",
+            version: payload.version || "2.0.0",
             settings: payload.settings,
             playback: payload.playback || DEFAULT_PLAYBACK,
             queue: payload.queue || { tracks: [], current_index: -1, repeat: "off", shuffle: false },
@@ -241,6 +257,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
             eq: payload.eq || null,
             localFolders: payload.local_folders || [],
             localTracks: payload.local_tracks || [],
+            updateInfo: payload.update || null,
             miniPlayer: Boolean(payload.desktop?.mini_player),
             alwaysOnTop: Boolean(payload.desktop?.always_on_top),
           });
@@ -256,6 +273,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
               paused: payload.paused ?? s.playback.paused,
               volume: payload.volume ?? s.playback.volume,
               status: payload.status ?? s.playback.status,
+              sleep_timer: payload.sleep_timer ?? s.playback.sleep_timer,
             },
           }));
           return;
@@ -291,9 +309,18 @@ export const useAppStore = create<AppStore>((set, get) => ({
           return;
         }
 
+        if (type === "history_updated") {
+          set({
+            recentPlays: payload.recent || [],
+            mostPlayed: payload.most_played || [],
+          });
+          return;
+        }
+
         if (type === "search_partial") {
-          if (payload.query === get().searchQuery) {
-            set({ searchResults: payload.results || [], searchGeneration: payload.generation || 0 });
+          const gen = Number(payload.generation || 0);
+          if (payload.query === get().searchQuery && gen >= get().searchGeneration) {
+            set({ searchResults: payload.results || [], searchGeneration: gen });
           }
           return;
         }
@@ -376,6 +403,16 @@ export const useAppStore = create<AppStore>((set, get) => ({
           return;
         }
 
+        if (type === "update_available") {
+          set({ updateInfo: payload as UpdateInfo, updateBannerHidden: false });
+          return;
+        }
+
+        if (type === "update_dismissed") {
+          set({ updateInfo: null, updateBannerHidden: true });
+          return;
+        }
+
         if (type === "toast") {
           get().addToast(payload.message, payload.level || "info");
         }
@@ -390,7 +427,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
     if (route.view === "playlist") {
       get().loadPlaylistDetail(route.playlistId);
     } else if (route.view === "downloads") {
-      api.getDownloads().then((dl) => set({ downloads: dl })).catch(() => {});
+      api
+        .getDownloads()
+        .then((dl) => set({ downloads: dl, downloadedIds: new Set<string>(dl.downloaded_ids || []) }))
+        .catch(() => {});
     } else if (route.view === "local") {
       api.getLocalFiles().then((lf) => set({ localFolders: lf.folders, localTracks: lf.tracks })).catch(() => {});
     }
@@ -420,6 +460,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   setContextMenu: (menu) => set({ contextMenu: menu }),
 
   addToast: (message, level = "info") => {
+    const notificationsEnabled = get().settings?.notifications_enabled;
+    if (notificationsEnabled === false && level !== "error") {
+      return;
+    }
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     set((s) => ({ toasts: [...s.toasts.slice(-3), { id, message, level }] }));
     window.setTimeout(() => get().removeToast(id), 3600);
@@ -428,9 +472,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   removeToast: (id) =>
     set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
 
-  runSearch: async (query, refresh = false, options) => {
+  runSearch: async (query, refresh = false, options, autoPlayFirst = false) => {
     const clean = query.trim();
     if (!clean) return;
+    const reqId = ++activeSearchReqId;
     set({
       searchQuery: clean,
       searchLoading: true,
@@ -440,6 +485,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     });
     try {
       const res = await api.search(clean, refresh, options);
+      if (reqId !== activeSearchReqId) return;
       if (res.detected_playlist) {
         set({
           detectedPlaylistUrl: res.detected_playlist,
@@ -448,12 +494,17 @@ export const useAppStore = create<AppStore>((set, get) => ({
         });
         return;
       }
+      const results = res.results || [];
       set({
-        searchResults: res.results || [],
+        searchResults: results,
         searchGeneration: res.generation || 0,
         searchLoading: false,
       });
+      if (autoPlayFirst && results.length > 0) {
+        api.playTrack(results[0], results, 0).catch(() => {});
+      }
     } catch (err: any) {
+      if (reqId !== activeSearchReqId) return;
       set({ searchLoading: false });
       get().addToast(err?.message || "Search failed", "error");
     }
@@ -486,6 +537,47 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
   },
 
+  checkForUpdates: async (force = true) => {
+    set({ checkingUpdates: true });
+    try {
+      const info = await api.checkUpdates(force);
+      set({
+        updateInfo: info,
+        checkingUpdates: false,
+        updateBannerHidden: info.update_available ? false : get().updateBannerHidden,
+      });
+      if (force) {
+        if (info.error) {
+          get().addToast(`Could not check for updates: ${info.error}`, "error");
+        } else if (info.update_available) {
+          get().addToast(`Voltra v${info.latest_version} is available!`, "success");
+        } else {
+          get().addToast(`You're up to date (Voltra v${info.current_version})`, "info");
+        }
+      }
+      return info;
+    } catch (err: any) {
+      set({ checkingUpdates: false });
+      if (force) {
+        get().addToast(err?.message || "Update check failed", "error");
+      }
+      return null;
+    }
+  },
+
+  dismissUpdate: async (skipPermanently = false) => {
+    const info = get().updateInfo;
+    set({ updateBannerHidden: true });
+    if (skipPermanently && info?.latest_version) {
+      try {
+        await api.dismissUpdate(info.latest_version);
+        set({ updateInfo: null });
+      } catch {
+        // ignore
+      }
+    }
+  },
+
   updateSettings: async (patch) => {
     const current = get().settings;
     if (current) {
@@ -496,5 +588,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
     const res = await api.updateSettings(patch);
     applyThemeToDom(res.settings);
     set({ settings: res.settings });
+  },
+
+  applySettings: (next) => {
+    applyThemeToDom(next);
+    set({ settings: next });
   },
 }));

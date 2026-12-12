@@ -331,10 +331,17 @@ class DownloadService:
                                 "-i",
                                 str(cached_file),
                                 "-vn",
-                                "-b:a",
-                                f"{self.quality_kbps}k",
-                                str(out_path),
                             ]
+                            if self.audio_format not in ("flac", "wav"):
+                                cmd.extend(["-b:a", f"{self.quality_kbps}k"])
+                            if self.embed_metadata:
+                                if track.title:
+                                    cmd.extend(["-metadata", f"title={track.title}"])
+                                if track.artist:
+                                    cmd.extend(["-metadata", f"artist={track.artist}"])
+                                if track.album:
+                                    cmd.extend(["-metadata", f"album={track.album}"])
+                            cmd.append(str(out_path))
                             extra_flags = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
                             subprocess.run(
                                 cmd,
@@ -352,6 +359,8 @@ class DownloadService:
                             if out_path.is_file():
                                 out_dur = probe_audio_duration(out_path, ffmpeg_cmd)
                                 if out_dur is not None and out_dur >= (expected_dur * 0.85):
+                                    if self.download_lrc_lyrics:
+                                        self._write_lrc_sidecar(track, out_path)
                                     progress_callback(DownloadProgress("completed", 100.0, "Instant", "", out_filename))
                                     return out_path
                                 else:
@@ -460,6 +469,11 @@ class DownloadService:
         elif final_path is not None:
             res_file = final_path.with_suffix(f".{self.audio_format}")
 
+        if not (res_file and res_file.is_file()) and track:
+            fallback_candidate = self.output_dir / f"{build_track_stem(track, self.filename_template)}.{self.audio_format}"
+            if fallback_candidate.is_file():
+                res_file = fallback_candidate
+
         if res_file and res_file.is_file():
             if expected_dur > 10.0:
                 final_dur = probe_audio_duration(res_file, ffmpeg_cmd)
@@ -485,13 +499,15 @@ class DownloadService:
             if track and self.download_lrc_lyrics:
                 self._write_lrc_sidecar(track, res_file)
             return res_file
+        if requested or final_path is not None:
+            raise RuntimeError("Download finished but converted audio file could not be located.")
         return self.output_dir
 
     def _write_lrc_sidecar(self, track: Track, audio_file: Path) -> None:
         try:
             from .lyrics import LyricsService
 
-            data = LyricsService()._fetch_sync(track)
+            data = LyricsService(proxy_url=self.proxy_url)._fetch_sync(track)
             if data.synced:
                 lines = []
                 for line in data.synced:
@@ -684,6 +700,8 @@ class DownloadManager:
                 path = future.result()
                 if cancel_event is not None and cancel_event.is_set():
                     raise DownloadCancelledError("Download cancelled.")
+                if path is None or (path.exists() and path.is_dir()):
+                    raise RuntimeError("Download finished without producing an audio file.")
                 with self._lock:
                     task.status = DownloadStatus.COMPLETED
                     task.result_path = path

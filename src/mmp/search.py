@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlparse
 
 from .logging_config import get_logger
 from .models import Track
+from .net import open_url
 
 logger = get_logger("search")
 
@@ -204,12 +205,7 @@ def _open_url_with_proxy(
     timeout: float = 8.0,
     proxy_url: str = "",
 ) -> bytes:
-    if proxy_url:
-        handler = urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
-        opener = urllib.request.build_opener(handler)
-        with opener.open(req, timeout=timeout) as resp:
-            return resp.read()
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with open_url(req, timeout=timeout, proxy_url=proxy_url) as resp:
         return resp.read()
 
 
@@ -685,8 +681,7 @@ class SearchService:
                 if res:
                     return res
             elif source == "SoundCloud":
-                offset = max(0, (opts.page - 1) * opts.limit_per_source)
-                res = self._soundcloud_v2_search(query, limit=opts.limit_per_source, offset=offset, proxy_url=proxy, timeout=timeout)
+                res = self._soundcloud_v2_search(query, limit=min(50, limit), offset=0, proxy_url=proxy, timeout=timeout)
                 if res:
                     return res
         except Exception as exc:
@@ -711,7 +706,7 @@ class SearchService:
             "context": {
                 "client": {
                     "clientName": "WEB_REMIX",
-                    "clientVersion": "1.20240724.01.00",
+                    "clientVersion": "1.20260101.01.00",
                     "hl": "en",
                     "gl": "US",
                 }
@@ -746,7 +741,7 @@ class SearchService:
             "context": {
                 "client": {
                     "clientName": "WEB",
-                    "clientVersion": "2.20240724.00.00",
+                    "clientVersion": "2.20260101.00.00",
                     "hl": "en",
                     "gl": "US",
                 }
@@ -783,7 +778,7 @@ class SearchService:
                 {
                     "q": query,
                     "client_id": cid,
-                    "limit": max(1, min(30, limit)),
+                    "limit": max(1, min(50, limit)),
                     "offset": max(0, offset),
                 }
             )
@@ -1048,31 +1043,43 @@ _QUALITY_FORMATS = {
 
 
 class StreamExtractor:
-    def __init__(self) -> None:
-        self._stream_cache: dict[str, AudioStream] = {}
+    def __init__(self, max_cache_size: int = 128) -> None:
+        self._stream_cache: OrderedDict[tuple[str, str], AudioStream] = OrderedDict()
+        self._max_cache_size = max(16, int(max_cache_size))
         self._cache_lock = threading.RLock()
         self.stream_quality: str = "best"
         self.proxy_url: str = ""
         self.cookies_from_browser: str = "none"
         self.socket_timeout: float = 15.0
 
+    def _cache_key(self, webpage_url: str) -> tuple[str, str]:
+        return (webpage_url, self.stream_quality)
+
     def get_cached_stream(self, webpage_url: str) -> AudioStream | None:
-        """Return non-expired cached stream if available."""
+        """Return non-expired cached stream for current stream_quality if available."""
+        key = self._cache_key(webpage_url)
         with self._cache_lock:
-            if webpage_url in self._stream_cache:
-                stream = self._stream_cache[webpage_url]
+            if key in self._stream_cache:
+                stream = self._stream_cache[key]
                 if not stream.is_expired():
+                    self._stream_cache.move_to_end(key)
                     return stream
-                self._stream_cache.pop(webpage_url, None)
+                self._stream_cache.pop(key, None)
             return None
 
     def cache_stream(self, webpage_url: str, stream: AudioStream) -> None:
+        key = self._cache_key(webpage_url)
         with self._cache_lock:
-            self._stream_cache[webpage_url] = stream
+            self._stream_cache[key] = stream
+            self._stream_cache.move_to_end(key)
+            while len(self._stream_cache) > self._max_cache_size:
+                self._stream_cache.popitem(last=False)
 
     def invalidate_stream(self, webpage_url: str) -> None:
         with self._cache_lock:
-            self._stream_cache.pop(webpage_url, None)
+            stale = [k for k in self._stream_cache if k[0] == webpage_url]
+            for k in stale:
+                self._stream_cache.pop(k, None)
 
     def clear_cache(self) -> None:
         with self._cache_lock:

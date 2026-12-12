@@ -131,13 +131,17 @@ export function TrackContextMenu() {
 
       <button
         type="button"
-        onClick={() => {
+        onClick={async () => {
           setContextMenu(null);
-          api.startDownload(track).catch(() => {});
-          addToast(
-            isDownloaded ? `Already downloaded: ${track.title}` : `Downloading: ${track.title}`,
-            isDownloaded ? "success" : "info"
-          );
+          try {
+            await api.startDownload(track);
+            addToast(
+              isDownloaded ? `Already downloaded: ${track.title}` : `Queued download: ${track.title}`,
+              isDownloaded ? "success" : "info"
+            );
+          } catch (err: any) {
+            addToast(err?.message || `Download failed: ${track.title}`, "error");
+          }
         }}
         className="flex w-full items-center gap-2 rounded px-2 py-1.5 hover:bg-[var(--accent)] hover:text-white cursor-pointer"
       >

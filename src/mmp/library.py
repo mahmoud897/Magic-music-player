@@ -155,6 +155,16 @@ class MusicLibrary:
                     file_path TEXT NOT NULL,
                     downloaded_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS local_tracks (
+                    id TEXT PRIMARY KEY,
+                    path TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL,
+                    artist TEXT NOT NULL DEFAULT '',
+                    album TEXT,
+                    duration INTEGER,
+                    mtime REAL NOT NULL DEFAULT 0,
+                    size INTEGER NOT NULL DEFAULT 0
+                );
                 """
             )
             # Additive column migrations for pre-v1.0 databases
@@ -700,6 +710,64 @@ class MusicLibrary:
                 "UPDATE local_folders SET last_scanned_at = ? WHERE path = ?",
                 (time.time(), folder_path),
             )
+
+    def load_local_tracks_cache(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM local_tracks").fetchall()
+            return {
+                str(row["path"]): {
+                    "id": row["id"],
+                    "path": row["path"],
+                    "title": row["title"],
+                    "artist": row["artist"],
+                    "album": row["album"],
+                    "duration": row["duration"],
+                    "mtime": float(row["mtime"] or 0.0),
+                    "size": int(row["size"] or 0),
+                }
+                for row in rows
+            }
+
+    def get_persisted_local_tracks(self) -> list[Track]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM local_tracks ORDER BY LOWER(artist) ASC, LOWER(title) ASC"
+            ).fetchall()
+            out: list[Track] = []
+            for row in rows:
+                out.append(
+                    Track(
+                        id=row["id"],
+                        title=row["title"],
+                        artist=row["artist"],
+                        duration=row["duration"],
+                        source="Local",
+                        webpage_url=f"local:{row['path']}",
+                        album=row["album"],
+                    )
+                )
+            return out
+
+    def save_local_tracks_cache(self, records: list[dict[str, Any]]) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM local_tracks")
+            for rec in records:
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO local_tracks (id, path, title, artist, album, duration, mtime, size)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        rec["id"],
+                        rec["path"],
+                        rec["title"],
+                        rec["artist"],
+                        rec.get("album"),
+                        rec.get("duration"),
+                        float(rec.get("mtime") or 0.0),
+                        int(rec.get("size") or 0),
+                    ),
+                )
 
     def list_custom_eq_presets(self) -> dict[str, list[float]]:
         with self._lock:

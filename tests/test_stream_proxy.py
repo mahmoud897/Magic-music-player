@@ -55,12 +55,16 @@ class _RangeStrictHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             return
         body = self.payload[start : end + 1]
+        self.close_connection = True
         self.send_response(206)
         self.send_header("Content-Type", "audio/mp4")
         self.send_header("Content-Range", f"bytes {start}-{end}/{len(self.payload)}")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(body)
+        for off in range(0, len(body), 65536):
+            self.wfile.write(body[off : off + 65536])
+        self.wfile.flush()
 
 
 class _HTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):

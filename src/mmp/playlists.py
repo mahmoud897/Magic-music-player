@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import re
 import urllib.parse
@@ -12,6 +13,7 @@ from typing import Any
 
 from .logging_config import get_logger
 from .models import Track
+from .net import open_url
 from .search import (
     USER_AGENT,
     YDL_BASE_OPTIONS,
@@ -57,6 +59,7 @@ class ImportedPlaylist:
     source_platform: str
     source_url: str
     tracks: list[Track]
+    truncated: bool = False
 
 
 def detect_platform_url(url: str) -> tuple[str, str, str] | None:
@@ -74,9 +77,14 @@ def detect_platform_url(url: str) -> tuple[str, str, str] | None:
         return ("apple_music", m.group(1).lower(), clean)
     parsed = urllib.parse.urlparse(clean)
     netloc = parsed.netloc.lower()
-    if "music.youtube.com" in netloc and ("list=" in parsed.query or "/playlist" in parsed.path):
+    qs = urllib.parse.parse_qs(parsed.query)
+    list_id = (qs.get("list") or [""])[0]
+    has_video = bool(qs.get("v"))
+    # Ignore infinite auto-generated YouTube Radio Mixes (list=RD...) when attached to a single video watch URL.
+    is_auto_mix = has_video and list_id.upper().startswith("RD")
+    if "music.youtube.com" in netloc and (("/playlist" in parsed.path) or (list_id and not is_auto_mix)):
         return ("ytmusic", "playlist", clean)
-    if ("youtube.com" in netloc or "youtu.be" in netloc) and ("list=" in parsed.query or "/playlist" in parsed.path):
+    if ("youtube.com" in netloc or "youtu.be" in netloc) and (("/playlist" in parsed.path) or (list_id and not is_auto_mix)):
         return ("youtube", "playlist", clean)
     if "soundcloud.com" in netloc and ("/sets/" in parsed.path or "/playlists/" in parsed.path):
         return ("soundcloud", "playlist", clean)
@@ -144,6 +152,7 @@ def parse_spotify_embed_html(html: str, kind: str, item_id: str, source_url: str
         source_platform="spotify",
         source_url=source_url,
         tracks=tracks,
+        truncated=(kind == "playlist" and len(tracks) >= 100),
     )
 
 
@@ -221,7 +230,8 @@ def parse_apple_music_html(html: str, source_url: str) -> ImportedPlaylist:
                     mins = int(dm.group(1) or 0)
                     secs = int(dm.group(2) or 0)
                     dur_sec = mins * 60 + secs if (mins or secs) else None
-                key = f"apple:track:{abs(hash((source_url, idx, t_title)))}"
+                digest = hashlib.sha1(f"{source_url}|{idx}|{t_title}".encode("utf-8")).hexdigest()[:20]
+                key = f"apple:track:{digest}"
                 tracks.append(
                     Track(
                         id=key,
@@ -272,14 +282,42 @@ def parse_m3u_content(text: str, name: str = "Imported M3U") -> ImportedPlaylist
             a, t = title.split(" - ", 1)
             artist, title = a.strip(), t.strip()
         is_http = line.startswith(("http://", "https://"))
+        is_external = line.startswith(("spotify:", "deezer:", "apple:"))
+        is_local_uri = line.startswith("local:")
+        if is_external:
+            if line.startswith("spotify:"):
+                src = "Spotify"
+            elif line.startswith("deezer:"):
+                src = "Deezer"
+            else:
+                src = "Apple Music"
+            tid = line
+            wurl = line
+            ext_id: str | None = line
+        elif is_http:
+            src = "M3U"
+            tid = line
+            wurl = line
+            ext_id = None
+        elif is_local_uri:
+            src = "Local"
+            tid = line
+            wurl = line
+            ext_id = None
+        else:
+            src = "Local"
+            tid = f"local:{line}"
+            wurl = f"local:{line}"
+            ext_id = None
         tracks.append(
             Track(
-                id=line if is_http else f"local:{line}",
+                id=tid,
                 title=title,
                 artist=artist,
                 duration=pending_dur,
-                source="M3U" if is_http else "Local",
-                webpage_url=line if is_http else f"local:{line}",
+                source=src,
+                webpage_url=wurl,
+                external_id=ext_id,
             )
         )
         pending_title = None
@@ -330,11 +368,7 @@ class PlaylistImporterService:
 
     def _resolve_short_url(self, url: str) -> str:
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-        if self.proxy_url:
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": self.proxy_url, "https": self.proxy_url}))
-        else:
-            opener = urllib.request.build_opener()
-        with opener.open(req, timeout=self.timeout_sec) as resp:
+        with open_url(req, timeout=self.timeout_sec, proxy_url=self.proxy_url) as resp:
             return resp.geturl()
 
     def _import_url_sync(self, url: str) -> ImportedPlaylist:
@@ -471,6 +505,7 @@ class PlaylistImporterService:
             source_platform=pl.source_platform,
             source_url=pl.source_url,
             tracks=all_tracks,
+            truncated=bool(next_url and len(all_tracks) >= 500),
         )
 
     def _import_ytdlp_playlist(self, platform: str, url: str) -> ImportedPlaylist:

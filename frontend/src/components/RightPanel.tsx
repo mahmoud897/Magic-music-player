@@ -1,8 +1,10 @@
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   Copy,
   ListMusic,
   Mic2,
   Music2,
+  Power,
   Radio,
   Save,
   Trash2,
@@ -12,6 +14,7 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import { useAppStore } from "../store/useAppStore";
 import { formatDuration } from "../utils/format";
+import { ConfirmModal } from "./modals/ConfirmModal";
 
 export function RightPanel() {
   const rightPanel = useAppStore((s) => s.rightPanel);
@@ -26,7 +29,9 @@ export function RightPanel() {
   const [dragIdx, setDragIdx] = useState<number | null>(null);
   const [savingPl, setSavingPl] = useState(false);
   const [plName, setPlName] = useState("");
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
   const activeLineRef = useRef<HTMLButtonElement>(null);
+  const queueScrollRef = useRef<HTMLDivElement>(null);
 
   const synced = lyrics.synced || [];
   const offsetSec = (settings?.lyrics_offset_ms || 0) / 1000;
@@ -39,6 +44,13 @@ export function RightPanel() {
       break;
     }
   }
+
+  const queueVirtualizer = useVirtualizer({
+    count: queue.tracks.length,
+    getScrollElement: () => queueScrollRef.current,
+    estimateSize: () => 46,
+    overscan: 10,
+  });
 
   useEffect(() => {
     if (rightPanel === "lyrics" && settings?.auto_karaoke_scroll && activeLineRef.current) {
@@ -56,6 +68,14 @@ export function RightPanel() {
       : settings?.lyrics_font_size === "xl"
       ? "text-lg"
       : "text-sm";
+
+  const handleClearQueueClick = () => {
+    if (settings?.confirm_clear_queue !== false && queue.tracks.length > 1) {
+      setConfirmClearOpen(true);
+      return;
+    }
+    api.queueClear().catch(() => {});
+  };
 
   return (
     <aside className="flex h-full w-[310px] shrink-0 flex-col bg-[var(--bg-sidebar)] border-l border-[var(--border-subtle)] select-none">
@@ -87,13 +107,25 @@ export function RightPanel() {
             Lyrics
           </button>
         </div>
-        <button
-          type="button"
-          onClick={() => setRightPanel("none")}
-          className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-        >
-          <X className="h-4 w-4" />
-        </button>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            title="Hide Panel"
+            onClick={() => setRightPanel("none")}
+            className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+          >
+            <X className="h-4 w-4" />
+          </button>
+          <span className="mx-0.5 h-4 w-px bg-[var(--border-subtle)]" />
+          <button
+            type="button"
+            title="Quit Voltra completely (exit background & tray)"
+            onClick={() => api.quitApp().catch(() => {})}
+            className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--danger)]/15 hover:text-[var(--danger)] transition-colors cursor-pointer"
+          >
+            <Power className="h-4 w-4" />
+          </button>
+        </div>
       </div>
 
       {rightPanel === "queue" ? (
@@ -129,7 +161,7 @@ export function RightPanel() {
                   <button
                     type="button"
                     title="Clear Queue"
-                    onClick={() => api.queueClear().catch(() => {})}
+                    onClick={handleClearQueueClick}
                     className="rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--danger)]/20 hover:text-[var(--danger)] cursor-pointer"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
@@ -166,64 +198,82 @@ export function RightPanel() {
             </form>
           ) : null}
 
-          <div className="flex-1 overflow-y-auto p-2 space-y-1">
+          <div ref={queueScrollRef} className="flex-1 overflow-y-auto p-2">
             {queue.tracks.length === 0 ? (
               <div className="flex flex-col items-center justify-center py-12 text-center text-xs text-[var(--text-muted)]">
                 <Music2 className="mb-2 h-8 w-8 opacity-40" />
                 <p>Queue is empty</p>
               </div>
             ) : (
-              queue.tracks.map((tr, idx) => {
-                const isCurrent = idx === queue.current_index;
-                return (
-                  <div
-                    key={`${tr.id}-${idx}`}
-                    draggable
-                    onDragStart={() => setDragIdx(idx)}
-                    onDragOver={(e) => {
-                      if (dragIdx !== null) e.preventDefault();
-                    }}
-                    onDrop={() => {
-                      if (dragIdx !== null && dragIdx !== idx) {
-                        api.queueReorder(dragIdx, idx).catch(() => {});
-                      }
-                      setDragIdx(null);
-                    }}
-                    onDoubleClick={() => api.queueJump(idx).catch(() => {})}
-                    className={`group flex items-center gap-2 rounded-md px-2 py-1.5 text-xs transition-colors cursor-pointer ${
-                      isCurrent
-                        ? "bg-[var(--accent-soft)] text-[var(--text-primary)] ring-1 ring-[var(--accent)]/40"
-                        : "hover:bg-[var(--bg-hover)] text-[var(--text-secondary)]"
-                    }`}
-                  >
-                    <span className="w-4 shrink-0 text-center text-[11px] text-[var(--text-muted)]">
-                      {isCurrent ? "▶" : idx + 1}
-                    </span>
-                    <div className="min-w-0 flex-1" onClick={() => api.queueJump(idx).catch(() => {})}>
-                      <div dir="auto" className={`truncate font-medium ${isCurrent ? "text-[var(--accent)]" : ""}`}>
-                        {tr.title}
-                      </div>
-                      <div dir="auto" className="truncate text-[11px] text-[var(--text-muted)]">
-                        {tr.artist}
-                      </div>
-                    </div>
-                    <span className="text-[11px] tabular-nums text-[var(--text-muted)]">
-                      {tr.duration_label || formatDuration(tr.duration)}
-                    </span>
-                    <button
-                      type="button"
-                      title="Remove from queue"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        api.queueRemove(idx).catch(() => {});
+              <div
+                style={{
+                  height: `${queueVirtualizer.getTotalSize()}px`,
+                  width: "100%",
+                  position: "relative",
+                }}
+              >
+                {queueVirtualizer.getVirtualItems().map((vRow) => {
+                  const idx = vRow.index;
+                  const tr = queue.tracks[idx];
+                  const isCurrent = idx === queue.current_index;
+                  return (
+                    <div
+                      key={`${tr.id}-${idx}`}
+                      draggable
+                      onDragStart={() => setDragIdx(idx)}
+                      onDragOver={(e) => {
+                        if (dragIdx !== null) e.preventDefault();
                       }}
-                      className="rounded p-1 opacity-0 group-hover:opacity-100 text-[var(--text-muted)] hover:text-[var(--danger)] cursor-pointer"
+                      onDrop={() => {
+                        if (dragIdx !== null && dragIdx !== idx) {
+                          api.queueReorder(dragIdx, idx).catch(() => {});
+                        }
+                        setDragIdx(null);
+                      }}
+                      onDragEnd={() => setDragIdx(null)}
+                      style={{
+                        position: "absolute",
+                        top: 0,
+                        left: 0,
+                        width: "100%",
+                        height: "42px",
+                        transform: `translateY(${vRow.start}px)`,
+                      }}
+                      className={`group flex items-center gap-2 rounded-md px-2 text-xs transition-colors cursor-pointer ${
+                        isCurrent
+                          ? "bg-[var(--accent-soft)] text-[var(--text-primary)] ring-1 ring-[var(--accent)]/40"
+                          : "hover:bg-[var(--bg-hover)] text-[var(--text-secondary)]"
+                      }`}
                     >
-                      <X className="h-3 w-3" />
-                    </button>
-                  </div>
-                );
-              })
+                      <span className="w-4 shrink-0 text-center text-[11px] text-[var(--text-muted)]">
+                        {isCurrent ? "▶" : idx + 1}
+                      </span>
+                      <div className="min-w-0 flex-1" onClick={() => api.queueJump(idx).catch(() => {})}>
+                        <div dir="auto" className={`truncate font-medium ${isCurrent ? "text-[var(--accent)]" : ""}`}>
+                          {tr.title}
+                        </div>
+                        <div dir="auto" className="truncate text-[11px] text-[var(--text-muted)]">
+                          {tr.artist}
+                        </div>
+                      </div>
+                      <span className="text-[11px] tabular-nums text-[var(--text-muted)]">
+                        {tr.duration_label || formatDuration(tr.duration)}
+                      </span>
+                      <button
+                        type="button"
+                        title="Remove from queue"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          api.queueRemove(idx).catch(() => {});
+                        }}
+                        className="rounded p-1 opacity-0 group-hover:opacity-100 text-[var(--text-muted)] hover:text-[var(--danger)] cursor-pointer"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
             )}
           </div>
         </div>
@@ -308,6 +358,18 @@ export function RightPanel() {
           </div>
         </div>
       )}
+
+      <ConfirmModal
+        open={confirmClearOpen}
+        title="Clear Playback Queue?"
+        message={`This will stop playback and remove all ${queue.tracks.length} tracks from your current queue.`}
+        confirmLabel="Clear Queue"
+        onCancel={() => setConfirmClearOpen(false)}
+        onConfirm={() => {
+          setConfirmClearOpen(false);
+          api.queueClear().catch(() => {});
+        }}
+      />
     </aside>
   );
 }

@@ -7,13 +7,17 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+from mmp import __version__ as APP_VERSION  # noqa: E402
+
 FRONTEND_DIR = ROOT / "frontend"
 WEB_DIST_DIR = ROOT / "src" / "mmp" / "web_dist"
 DIST_DIR = ROOT / "dist"
 BUILD_DIR = ROOT / "build"
-APP_NAME = "Magic Music Player"
+APP_NAME = "Voltra"
 PACKAGE_DIR = DIST_DIR / APP_NAME
-ZIP_NAME = "Magic-Music-Player-Windows-x64.zip"
+ZIP_NAME = "Voltra-Windows-x64.zip"
+VERSIONED_ZIP_NAME = f"Voltra-v{APP_VERSION}-Windows-x64.zip"
 
 
 def clean():
@@ -44,6 +48,7 @@ def build_pyinstaller():
 
     python_exe = sys.executable
     icon_path = ROOT / "assets" / "icon.ico"
+    logo_path = ROOT / "assets" / "voltra-logo.png"
 
     cmd = [
         python_exe,
@@ -55,6 +60,7 @@ def build_pyinstaller():
         f"--icon={icon_path}",
         "--paths=src",
         f"--add-data={icon_path};assets",
+        f"--add-data={logo_path};assets",
         f"--add-data={WEB_DIST_DIR};web_dist",
         "--collect-all=webview",
         "--collect-all=pythonnet",
@@ -111,23 +117,29 @@ def bundle_tools_and_assets():
             shutil.copy2(src_dll, target_mpv / dll_name)
 
     (PACKAGE_DIR / "downloads").mkdir(parents=True, exist_ok=True)
+    license_src = ROOT / "LICENSE"
+    if license_src.exists():
+        shutil.copy2(license_src, PACKAGE_DIR / "LICENSE")
 
-    readme_content = """=================================================
-  Magic Music Player (MMP) v1.0.0
+    readme_content = f"""=================================================
+  Voltra v{APP_VERSION} — by Voltra
 =================================================
 
 HOW TO RUN:
-1. Double-click "Magic Music Player.exe" to launch.
-2. No Python, no Node, no FFmpeg, and no additional software is required.
+1. Double-click "Voltra.exe" to launch.
+2. No Python, no Node, no FFmpeg, and no extra setup is required.
 
-NEW IN v1.0.0:
-- Discord-inspired React + Tailwind UI powered by lightweight Edge WebView2.
-- Spotify, YouTube, YouTube Music, SoundCloud, Deezer & Apple Music playlist import (ad-free playback).
-- Fast InnerTube + SoundCloud v2 search with Arabic/English normalization, filters & deduplication.
-- 50+ Settings across Appearance, Audio Output, 10-Band EQ, Downloads, Work Mode (Tray/Boss Key), and Network Proxy.
-- Local Music folder scanner, Ctrl+K Quick Switcher, drag-and-drop playlists & queue, and Mini-Player.
+WHAT'S NEW IN v{APP_VERSION}:
+- Voltra identity & refreshed UI powered by lightweight Edge WebView2 + libmpv.
+- Automatic GitHub Releases update checker (Settings -> Diagnostics -> Check for Updates).
+- Multi-source search (YouTube Music, YouTube, SoundCloud) with Arabic/English normalization.
+- Import playlists from Spotify, YouTube, YouTube Music, SoundCloud, Deezer, Apple Music & M3U8.
+- Offline downloads (MP3/M4A/Opus/FLAC/WAV) with ID3 tags, embedded cover art, and .lrc lyrics.
+- Local Music Library with ID3/FLAC/MP4 tag parsing, incremental scanning, and SQLite indexing.
+- 10-band parametric EQ, Crossfade, ReplayGain, Sleep Timer, Boss Key, System Tray & Mini-Player.
 
-Enjoy listening!
+Repository: https://github.com/mahmoud897/Magic-music-player
+License: MIT (see LICENSE)
 """
     (PACKAGE_DIR / "README.txt").write_text(readme_content, encoding="utf-8")
 
@@ -144,7 +156,7 @@ def create_zip_archive():
     size_mb = zip_path.stat().st_size / (1024 * 1024)
     print(f"Package created successfully: {zip_path} ({size_mb:.2f} MB)")
 
-    versioned_zip = DIST_DIR / "Magic-Music-Player-v1.0.0-Windows-x64.zip"
+    versioned_zip = DIST_DIR / VERSIONED_ZIP_NAME
     shutil.copy2(zip_path, versioned_zip)
     print(f"Created versioned copy: {versioned_zip}")
 

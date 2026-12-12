@@ -11,6 +11,7 @@ import sys
 import threading
 import urllib.parse
 import urllib.request
+import webbrowser
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,7 @@ from .config import get_app_dir
 from .controller import MMPController
 from .logging_config import get_logger
 from .models import Track
+from .net import open_url
 from .platform_win32 import os_start_file, show_in_explorer
 from .search import USER_AGENT
 
@@ -203,32 +205,35 @@ class QueueHandler(BaseApiHandler):
 class QueueActionHandler(BaseApiHandler):
     async def post(self, action: str) -> None:
         body = self.json_body()
-        if action == "add":
-            tr = Track.from_dict(body.get("track") or {})
-            await asyncio.to_thread(self.controller.queue_add, tr)
-        elif action == "play-next":
-            tr = Track.from_dict(body.get("track") or {})
-            await asyncio.to_thread(self.controller.queue_play_next, tr)
-        elif action == "remove":
-            await asyncio.to_thread(self.controller.queue_remove, int(body.get("index", -1)))
-        elif action == "reorder":
-            await asyncio.to_thread(
-                self.controller.queue_reorder,
-                int(body.get("from_index", -1)),
-                int(body.get("to_index", -1)),
-            )
-        elif action == "jump":
-            await asyncio.to_thread(self.controller.queue_jump, int(body.get("index", -1)))
-        elif action == "clear":
-            await asyncio.to_thread(self.controller.queue_clear)
-        elif action == "save-as-playlist":
-            pl = await asyncio.to_thread(self.controller.save_queue_as_playlist, str(body.get("name") or "Queue Mix"))
-            self.send_json({"playlist": pl})
-            return
-        else:
-            self.send_json({"error": f"Unknown queue action: {action}"}, status=404)
-            return
-        self.send_json({"ok": True})
+        try:
+            if action == "add":
+                tr = Track.from_dict(body.get("track") or {})
+                await asyncio.to_thread(self.controller.queue_add, tr)
+            elif action == "play-next":
+                tr = Track.from_dict(body.get("track") or {})
+                await asyncio.to_thread(self.controller.queue_play_next, tr)
+            elif action == "remove":
+                await asyncio.to_thread(self.controller.queue_remove, int(body.get("index", -1)))
+            elif action == "reorder":
+                await asyncio.to_thread(
+                    self.controller.queue_reorder,
+                    int(body.get("from_index", -1)),
+                    int(body.get("to_index", -1)),
+                )
+            elif action == "jump":
+                await asyncio.to_thread(self.controller.queue_jump, int(body.get("index", -1)))
+            elif action == "clear":
+                await asyncio.to_thread(self.controller.queue_clear)
+            elif action == "save-as-playlist":
+                pl = await asyncio.to_thread(self.controller.save_queue_as_playlist, str(body.get("name") or "Queue Mix"))
+                self.send_json({"playlist": pl})
+                return
+            else:
+                self.send_json({"error": f"Unknown queue action: {action}"}, status=404)
+                return
+            self.send_json({"ok": True})
+        except (ValueError, TypeError) as exc:
+            self.send_json({"error": f"Invalid parameters: {exc}"}, status=400)
 
 
 class PlaylistsHandler(BaseApiHandler):
@@ -306,8 +311,13 @@ class PlaylistExportHandler(BaseApiHandler):
         fmt = self.get_query_argument("format", default="m3u8")
         try:
             fname, content = self.controller.export_playlist(playlist_id, fmt=fmt)
-            self.set_header("Content-Type", "text/plain; charset=utf-8")
-            self.set_header("Content-Disposition", f'attachment; filename="{fname}"')
+            ascii_fallback = "".join(c if 32 <= ord(c) < 127 and c not in '"\\' else "_" for c in fname).strip() or f"playlist.{fmt}"
+            utf8_encoded = urllib.parse.quote(fname, safe="")
+            self.set_header("Content-Type", "application/json; charset=utf-8" if fmt.lower() == "json" else "text/plain; charset=utf-8")
+            self.set_header(
+                "Content-Disposition",
+                f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{utf8_encoded}",
+            )
             self.write(content)
         except Exception as exc:
             self.send_json({"error": str(exc)}, status=404)
@@ -377,42 +387,47 @@ class DownloadsHandler(BaseApiHandler):
 class DownloadActionHandler(BaseApiHandler):
     async def post(self, action: str) -> None:
         body = self.json_body()
-        if action == "start":
-            tr = Track.from_dict(body.get("track") or {})
-            res = await asyncio.to_thread(self.controller.start_download, tr)
-            self.send_json({"task": res})
-        elif action == "batch":
-            raw = body.get("tracks") or []
-            tracks = [Track.from_dict(t) for t in raw if isinstance(t, dict)]
-            res = await asyncio.to_thread(self.controller.start_batch_download, tracks)
-            self.send_json({"tasks": res})
-        elif action == "cancel":
-            ok = self.controller.download_manager.cancel(str(body.get("track_id") or ""))
-            self.send_json({"ok": ok})
-        elif action == "retry":
-            task = self.controller.download_manager.retry(str(body.get("track_id") or ""))
-            self.send_json({"ok": task is not None})
-        elif action == "clear":
-            self.controller.download_manager.clear_finished()
-            self.send_json({"ok": True})
-        elif action == "open-folder":
-            os_start_file(self.controller.config_model.ensure_download_dir())
-            self.send_json({"ok": True})
-        elif action == "show-file":
-            ok = show_in_explorer(str(body.get("path") or ""))
-            self.send_json({"ok": ok})
-        elif action == "delete-file":
-            target = Path(str(body.get("path") or "")).resolve()
-            dl_dir = self.controller.config_model.ensure_download_dir().resolve()
-            if target.is_file() and dl_dir in target.parents:
-                target.unlink(missing_ok=True)
-                self.controller.library.remove_download_by_path(str(target))
-                self.controller.emit("downloads_updated", self.controller.list_downloads())
+        try:
+            if action == "start":
+                tr = Track.from_dict(body.get("track") or {})
+                res = await asyncio.to_thread(self.controller.start_download, tr)
+                self.send_json({"task": res})
+            elif action == "batch":
+                raw = body.get("tracks") or []
+                tracks = [Track.from_dict(t) for t in raw if isinstance(t, dict)]
+                res = await asyncio.to_thread(self.controller.start_batch_download, tracks)
+                self.send_json({"tasks": res})
+            elif action == "cancel":
+                ok = self.controller.download_manager.cancel(str(body.get("track_id") or ""))
+                self.send_json({"ok": ok})
+            elif action == "retry":
+                task = self.controller.download_manager.retry(str(body.get("track_id") or ""))
+                self.send_json({"ok": task is not None})
+            elif action == "clear":
+                self.controller.download_manager.clear_finished()
+                snapshot = self.controller.list_downloads()
+                self.controller.emit("downloads_updated", snapshot)
+                self.send_json({"ok": True, "downloads": snapshot})
+            elif action == "open-folder":
+                os_start_file(self.controller.config_model.ensure_download_dir())
                 self.send_json({"ok": True})
+            elif action == "show-file":
+                ok = show_in_explorer(str(body.get("path") or ""))
+                self.send_json({"ok": ok})
+            elif action == "delete-file":
+                target = Path(str(body.get("path") or "")).resolve()
+                dl_dir = self.controller.config_model.ensure_download_dir().resolve()
+                if target.is_file() and dl_dir in target.parents:
+                    target.unlink(missing_ok=True)
+                    self.controller.library.remove_download_by_path(str(target))
+                    self.controller.emit("downloads_updated", self.controller.list_downloads())
+                    self.send_json({"ok": True})
+                else:
+                    self.send_json({"error": "File not inside downloads folder"}, status=400)
             else:
-                self.send_json({"error": "File not inside downloads folder"}, status=400)
-        else:
-            self.send_json({"error": "Unknown download action"}, status=404)
+                self.send_json({"error": "Unknown download action"}, status=404)
+        except Exception as exc:
+            self.send_json({"error": str(exc)}, status=400)
 
 
 class LyricsHandler(BaseApiHandler):
@@ -473,13 +488,17 @@ class SettingsActionHandler(BaseApiHandler):
         elif action == "import":
             body = self.json_body()
             raw = body.get("json")
-            if isinstance(raw, str):
-                self.controller.config_model.import_json(raw)
-                self.controller.config_model.save()
-                self.controller._apply_config_to_services()
-            elif isinstance(body.get("settings"), dict):
-                self.controller.update_settings(body["settings"])
-            self.send_json({"settings": self.controller.config_model.to_dict()})
+            try:
+                if isinstance(raw, str):
+                    data = self.controller.import_settings_json(raw)
+                elif isinstance(body.get("settings"), dict):
+                    data = self.controller.update_settings(body["settings"])
+                else:
+                    self.send_json({"error": "Missing settings JSON payload"}, status=400)
+                    return
+                self.send_json({"settings": data})
+            except Exception as exc:
+                self.send_json({"error": str(exc)}, status=400)
         else:
             self.send_json({"error": "Unknown settings action"}, status=404)
 
@@ -526,6 +545,19 @@ class CacheClearHandler(BaseApiHandler):
         self.send_json({"diagnostics": diag})
 
 
+class UpdatesHandler(BaseApiHandler):
+    async def get(self) -> None:
+        force = self.get_query_argument("force", default="1") not in ("0", "false", "False")
+        data = await asyncio.to_thread(self.controller.check_for_updates, force=force)
+        self.send_json(data)
+
+    def post(self) -> None:
+        body = self.json_body()
+        version = str(body.get("version") or "").strip()
+        self.controller.dismiss_update(version)
+        self.send_json({"ok": True})
+
+
 class DesktopActionHandler(BaseApiHandler):
     async def post(self, action: str) -> None:
         body = self.json_body()
@@ -553,6 +585,16 @@ class DesktopActionHandler(BaseApiHandler):
         elif action == "boss-hide":
             await asyncio.to_thread(self.controller.call_desktop_hook, "toggle_boss_hide")
             self.send_json({"ok": True})
+        elif action == "quit":
+            self.send_json({"ok": True})
+            threading.Timer(0.06, self.controller.call_desktop_hook, args=("quit_app",)).start()
+        elif action == "open-url":
+            raw_url = str(body.get("url") or "").strip()
+            if raw_url.startswith(("https://", "http://")):
+                webbrowser.open(raw_url)
+                self.send_json({"ok": True})
+            else:
+                self.send_json({"error": "Only http(s) URLs are allowed"}, status=400)
         else:
             self.send_json({"error": "Unknown desktop action"}, status=404)
 
@@ -574,15 +616,7 @@ class ThumbnailProxyHandler(BaseApiHandler):
             if cached_path.is_file() and cached_path.stat().st_size > 100:
                 return cached_path.read_bytes(), "image/jpeg"
             req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-            if self.controller.config_model.proxy_url:
-                opener = urllib.request.build_opener(
-                    urllib.request.ProxyHandler(
-                        {"http": self.controller.config_model.proxy_url, "https": self.controller.config_model.proxy_url}
-                    )
-                )
-            else:
-                opener = urllib.request.build_opener()
-            with opener.open(req, timeout=5.0) as resp:
+            with open_url(req, timeout=5.0, proxy_url=self.controller.config_model.proxy_url) as resp:
                 data = resp.read(1_000_000)
                 ctype = resp.headers.get("Content-Type") or "image/jpeg"
             if data:
@@ -721,6 +755,7 @@ class LocalApiServer:
                 (r"/api/eq/presets", EqPresetHandler, auth_kw),
                 (r"/api/eq/presets/(.+)", EqPresetHandler, auth_kw),
                 (r"/api/cache/clear", CacheClearHandler, auth_kw),
+                (r"/api/updates/(?:check|dismiss)", UpdatesHandler, auth_kw),
                 (r"/api/desktop/([a-z-]+)", DesktopActionHandler, auth_kw),
                 (r"/api/thumb", ThumbnailProxyHandler, auth_kw),
                 (r"/(.*)", SpaStaticHandler, {"dist_dir": self.dist_dir}),
@@ -771,7 +806,10 @@ class LocalApiServer:
         if loop is None or loop.is_closed():
             return
         message = json.dumps({"type": event_type, "payload": payload}, ensure_ascii=False)
-        loop.call_soon_threadsafe(self._broadcast_ws, message)
+        try:
+            loop.call_soon_threadsafe(self._broadcast_ws, message)
+        except RuntimeError:
+            return
 
     def _broadcast_ws(self, message: str) -> None:
         with self._ws_lock:

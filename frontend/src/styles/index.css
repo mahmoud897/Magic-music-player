@@ -132,15 +132,94 @@ input[type="range"].discord-range:hover::-webkit-slider-thumb {
   transform: scale(1.2);
 }
 
-/* Animated playing equalizer bars */
+/* Animated playing equalizer / voltage bars */
 @keyframes eq-bounce {
-  0%, 100% { transform: scaleY(0.35); }
-  50% { transform: scaleY(1); }
+  0%, 100% { transform: scaleY(0.28); opacity: 0.72; }
+  45% { transform: scaleY(1); opacity: 1; }
+  70% { transform: scaleY(0.52); opacity: 0.85; }
 }
 
 .eq-bar {
   transform-origin: bottom;
-  animation: eq-bounce 0.85s ease-in-out infinite;
+  animation: eq-bounce 0.78s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
-.eq-bar-2 { animation-delay: 0.2s; }
-.eq-bar-3 { animation-delay: 0.45s; }
+.eq-bar-2 { animation-delay: 0.16s; }
+.eq-bar-3 { animation-delay: 0.34s; }
+.eq-bar-4 { animation-delay: 0.52s; }
+
+/* Voltra electric current animations (minimalist, single-accent tone) */
+@keyframes volt-current-slide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(260%); }
+}
+
+@keyframes volt-loading-sweep {
+  0% { transform: translateX(-120%); }
+  100% { transform: translateX(320%); }
+}
+
+@keyframes volt-bolt-pulse {
+  0%, 100% { opacity: 0.55; transform: scale(0.94); }
+  50% { opacity: 1; transform: scale(1.06); }
+}
+
+@keyframes volt-ring-breathe {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 45%, transparent); }
+  50% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 0%, transparent); }
+}
+
+@keyframes volt-wave-dash {
+  0% { stroke-dashoffset: 48; }
+  100% { stroke-dashoffset: 0; }
+}
+
+.volt-current-sheen {
+  position: relative;
+  overflow: hidden;
+}
+
+.volt-current-sheen::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 42%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.55) 50%,
+    transparent 100%
+  );
+  animation: volt-current-slide 2.1s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  pointer-events: none;
+}
+
+.volt-loading-beam {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 36%;
+  border-radius: 9999px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--accent) 45%,
+    rgba(255, 255, 255, 0.85) 55%,
+    var(--accent) 68%,
+    transparent 100%
+  );
+  animation: volt-loading-sweep 1.25s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.volt-bolt-pulse {
+  animation: volt-bolt-pulse 1.05s ease-in-out infinite;
+}
+
+.volt-ring-pulse {
+  animation: volt-ring-breathe 1.6s ease-in-out infinite;
+}
+
+.volt-arc-path {
+  stroke-dasharray: 12 36;
+  animation: volt-wave-dash 1.2s linear infinite;
+}

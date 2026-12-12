@@ -10,7 +10,8 @@ import {
   Sparkles,
 } from "lucide-react";
 import { useState } from "react";
-import { api, thumbProxyUrl } from "../api/client";
+import { api } from "../api/client";
+import { TrackArtwork } from "../components/TrackArtwork";
 import { TrackList } from "../components/TrackList";
 import { useAppStore } from "../store/useAppStore";
 import { formatDuration, sourceBadgeMeta } from "../utils/format";
@@ -20,6 +21,7 @@ export function HomeView() {
   const recentPlays = useAppStore((s) => s.recentPlays);
   const mostPlayed = useAppStore((s) => s.mostPlayed);
   const playlists = useAppStore((s) => s.playlists);
+  const settings = useAppStore((s) => s.settings);
   const setRoute = useAppStore((s) => s.setRoute);
   const setImportModalOpen = useAppStore((s) => s.setImportModalOpen);
   const runSearch = useAppStore((s) => s.runSearch);
@@ -54,16 +56,23 @@ export function HomeView() {
       {/* Hero Banner */}
       <div className="rounded-2xl bg-gradient-to-br from-[var(--accent)]/25 via-[var(--bg-sidebar)] to-[var(--bg-rail)] p-6 border border-[var(--border-subtle)]">
         <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <div className="inline-flex items-center gap-1.5 rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-[11px] font-bold text-[var(--accent)] mb-2">
-              <Sparkles className="h-3 w-3" /> AD-FREE WORK MUSIC ENGINE
+          <div className="flex items-center gap-4">
+            <img
+              src="/voltra-logo.png"
+              alt="Voltra"
+              className="hidden sm:block h-14 w-14 shrink-0 rounded-2xl shadow-lg ring-1 ring-white/10"
+            />
+            <div>
+              <div className="inline-flex items-center gap-1.5 rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-[11px] font-bold text-[var(--accent)] mb-2">
+                <Sparkles className="h-3 w-3" /> VOLTRA · AD-FREE MUSIC ENGINE
+              </div>
+              <h1 className="text-2xl font-extrabold tracking-tight text-[var(--text-primary)]">
+                Welcome back to Voltra
+              </h1>
+              <p className="mt-1 text-xs text-[var(--text-secondary)]">
+                Search YouTube, YT Music & SoundCloud or paste any Spotify / Deezer / Apple Music playlist link to play with zero ads.
+              </p>
             </div>
-            <h1 className="text-2xl font-extrabold tracking-tight text-[var(--text-primary)]">
-              Welcome back to Magic Music Player
-            </h1>
-            <p className="mt-1 text-xs text-[var(--text-secondary)]">
-              Search YouTube, YT Music & SoundCloud or paste any Spotify / Deezer / Apple Music playlist link to play with zero ads.
-            </p>
           </div>
 
           {playback.track ? (
@@ -141,7 +150,6 @@ export function HomeView() {
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3">
             {playlists.map((pl) => {
               const badge = sourceBadgeMeta(pl.source_platform);
-              const cover = thumbProxyUrl(pl.cover_url);
               return (
                 <button
                   key={pl.id}
@@ -150,13 +158,13 @@ export function HomeView() {
                   className="group flex flex-col rounded-xl bg-[var(--bg-sidebar)] p-3 text-left transition-all hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] cursor-pointer"
                 >
                   <div className="relative mb-2.5 aspect-square w-full overflow-hidden rounded-lg bg-[var(--bg-rail)]">
-                    {cover ? (
-                      <img src={cover} alt="" className="h-full w-full object-cover group-hover:scale-105 transition-transform" />
-                    ) : (
-                      <div className="flex h-full w-full items-center justify-center text-[var(--text-muted)]">
-                        <Disc3 className="h-10 w-10 opacity-40" />
-                      </div>
-                    )}
+                    <TrackArtwork
+                      url={pl.cover_url}
+                      enabled={settings?.show_thumbnails !== false}
+                      icon="disc"
+                      iconClassName="h-10 w-10 opacity-40"
+                      imgClassName="h-full w-full object-cover group-hover:scale-105 transition-transform"
+                    />
                     <span
                       className="absolute bottom-2 left-2 rounded px-1.5 py-0.5 text-[10px] font-bold text-white shadow"
                       style={{ backgroundColor: badge.color }}
@@ -194,7 +202,6 @@ export function HomeView() {
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
             {recentPlays.slice(0, 6).map((tr, i) => {
-              const thumb = thumbProxyUrl(tr.thumbnail_url);
               return (
                 <button
                   key={`${tr.id}-${i}`}
@@ -203,13 +210,7 @@ export function HomeView() {
                   className="group flex items-center gap-3 rounded-xl bg-[var(--bg-sidebar)] p-2 text-left hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] cursor-pointer"
                 >
                   <div className="h-11 w-11 shrink-0 overflow-hidden rounded-lg bg-[var(--bg-rail)]">
-                    {thumb ? (
-                      <img src={thumb} alt="" className="h-full w-full object-cover" />
-                    ) : (
-                      <div className="flex h-full w-full items-center justify-center text-[var(--text-muted)]">
-                        <Play className="h-4 w-4" />
-                      </div>
-                    )}
+                    <TrackArtwork url={tr.thumbnail_url} enabled={settings?.show_thumbnails !== false} />
                   </div>
                   <div className="min-w-0 flex-1">
                     <div dir="auto" className="truncate text-xs font-semibold text-[var(--text-primary)]">

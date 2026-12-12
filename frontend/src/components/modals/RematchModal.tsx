@@ -99,7 +99,11 @@ export function RematchModal() {
                       onClick={async () => {
                         await api.selectRematch(sourceKey, cand);
                         setTrack(null);
-                        await api.playTrack(cand);
+                        await api.playTrack({
+                          ...cand,
+                          external_id: sourceKey,
+                          thumbnail_url: track.thumbnail_url || cand.thumbnail_url,
+                        });
                       }}
                       className="flex items-center gap-1 rounded-md bg-[var(--accent)] px-2.5 py-1.5 font-semibold text-white hover:bg-[var(--accent-hover)] cursor-pointer"
                     >

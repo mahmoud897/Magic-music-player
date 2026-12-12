@@ -42,7 +42,7 @@ def set_windows_app_id() -> None:
     try:
         import ctypes
 
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MagicMusicPlayer.MMP.Desktop")
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Voltra.MusicPlayer.Desktop")
     except Exception as exc:
         logger.debug("Could not set AppUserModelID: %s", exc)
 
@@ -60,7 +60,7 @@ def acquire_single_instance() -> bool:
 
 
 def focus_existing_instance() -> None:
-    """Bring an already running Magic Music Player window to the foreground."""
+    """Bring an already running Voltra window to the foreground."""
     if sys.platform != "win32":
         return
     import ctypes
@@ -75,7 +75,7 @@ def focus_existing_instance() -> None:
         if length:
             buffer = ctypes.create_unicode_buffer(length + 1)
             user32.GetWindowTextW(hwnd, buffer, length + 1)
-            if buffer.value.startswith("Magic Music Player"):
+            if buffer.value.startswith(("Voltra", "Magic Music Player")):
                 found.append(hwnd)
         return True
 
@@ -106,6 +106,36 @@ def resolve_icon_path() -> Path | None:
         if p.exists():
             return p
     return None
+
+
+def apply_window_icon(hwnd: int, icon_path: Path | None = None) -> bool:
+    """Explicitly apply small & big Win32 icons to a window handle (titlebar + taskbar)."""
+    if sys.platform != "win32" or not hwnd:
+        return False
+    path = icon_path or resolve_icon_path()
+    if path is None or not path.exists():
+        return False
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        IMAGE_ICON = 1
+        LR_LOADFROMFILE = 0x0010
+        LR_DEFAULTSIZE = 0x0040
+        WM_SETICON = 0x0080
+        ICON_SMALL = 0
+        ICON_BIG = 1
+
+        small_h = user32.LoadImageW(None, str(path), IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
+        big_h = user32.LoadImageW(None, str(path), IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE)
+        if small_h:
+            user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small_h)
+        if big_h:
+            user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, big_h)
+        return bool(small_h or big_h)
+    except Exception as exc:
+        logger.debug("apply_window_icon failed: %s", exc)
+        return False
 
 
 class SystemTrayController:
@@ -154,14 +184,14 @@ class SystemTrayController:
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Quit", lambda _icon, _item: self._on_quit()),
         )
-        self._icon = pystray.Icon("MagicMusicPlayer", image, "Magic Music Player", menu)
+        self._icon = pystray.Icon("Voltra", image, "Voltra", menu)
         self._thread = threading.Thread(target=self._icon.run, name="mmp-tray", daemon=True)
         self._thread.start()
 
     def update_tooltip(self, text: str) -> None:
         if self._icon is not None:
             try:
-                self._icon.title = (text or "Magic Music Player")[:120]
+                self._icon.title = (text or "Voltra")[:120]
             except Exception:
                 pass
 

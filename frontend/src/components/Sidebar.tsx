@@ -3,7 +3,6 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
-  Disc3,
   Flame,
   Heart,
   Link2,
@@ -26,6 +25,7 @@ export function Sidebar() {
   const playlists = useAppStore((s) => s.playlists);
   const settings = useAppStore((s) => s.settings);
   const eq = useAppStore((s) => s.eq);
+  const updateInfo = useAppStore((s) => s.updateInfo);
   const updateSettings = useAppStore((s) => s.updateSettings);
   const setCommandPaletteOpen = useAppStore((s) => s.setCommandPaletteOpen);
   const setImportModalOpen = useAppStore((s) => s.setImportModalOpen);
@@ -70,11 +70,13 @@ export function Sidebar() {
       {/* Header + Quick Switcher */}
       <div className="flex items-center justify-between px-3 pt-3 pb-2 border-b border-[var(--border-subtle)]">
         <div className="flex items-center gap-2 min-w-0">
-          <div className="flex h-6 w-6 items-center justify-center rounded-md bg-[var(--accent)] text-white shadow-sm">
-            <Disc3 className="h-4 w-4" />
-          </div>
-          <span className="truncate text-sm font-bold tracking-tight text-[var(--text-primary)]">
-            Magic Player
+          <img
+            src="/voltra-logo.png"
+            alt="Voltra"
+            className="h-7 w-7 shrink-0 rounded-lg shadow-sm"
+          />
+          <span className="truncate text-sm font-extrabold tracking-tight text-[var(--text-primary)]">
+            Voltra
           </span>
         </div>
         <button
@@ -269,11 +271,14 @@ export function Sidebar() {
           </button>
           <button
             type="button"
-            title="All Settings"
-            onClick={() => setSettingsOpen(true, "appearance")}
-            className="rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+            title={updateInfo?.update_available ? `All Settings (Voltra v${updateInfo.latest_version} available)` : "All Settings"}
+            onClick={() => setSettingsOpen(true, updateInfo?.update_available ? "diagnostics" : "appearance")}
+            className="relative rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
           >
             <Settings className="h-4 w-4" />
+            {updateInfo?.update_available ? (
+              <span className="absolute top-1 right-1 h-2 w-2 rounded-full bg-[#38bdf8] ring-2 ring-[var(--bg-rail)]" />
+            ) : null}
           </button>
         </div>
       </div>

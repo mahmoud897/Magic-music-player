@@ -187,6 +187,21 @@ export interface AppSettings {
   request_timeout_sec: number;
   stream_retries: number;
   cookies_from_browser: "none" | "chrome" | "edge" | "firefox" | "brave";
+  check_updates_on_launch: boolean;
+  dismissed_update_version: string;
+}
+
+export interface UpdateInfo {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_name: string;
+  release_notes: string;
+  release_url: string;
+  download_url: string;
+  published_at: string;
+  checked_at: number;
+  error?: string | null;
 }
 
 export interface ProviderStatus {

@@ -16,7 +16,9 @@ from .platform_win32 import (
     GlobalHotkeyListener,
     SystemTrayController,
     acquire_single_instance,
+    apply_window_icon,
     focus_existing_instance,
+    resolve_icon_path,
     set_windows_app_id,
     trim_process_memory,
 )
@@ -25,7 +27,7 @@ logger = get_logger("desktop")
 
 
 def run_desktop_app(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Magic Music Player")
+    parser = argparse.ArgumentParser(description="Voltra Music Player")
     parser.add_argument("--web", action="store_true", help="Run local web server only without opening WebView window.")
     parser.add_argument("--port", type=int, default=0, help="Port for local server (default: auto).")
     parser.add_argument("--minimized", action="store_true", help="Start minimized.")
@@ -42,10 +44,10 @@ def run_desktop_app(argv: list[str] | None = None) -> int:
     controller = MMPController()
     server = LocalApiServer(controller, port=args.port)
     server.start()
-    logger.info("Magic Music Player API server listening on %s", server.base_url)
+    logger.info("Voltra API server listening on %s", server.base_url)
 
     if args.web:
-        print(f"Magic Music Player Web UI: {server.app_url}", flush=True)
+        print(f"Voltra Web UI: {server.app_url}", flush=True)
         try:
             while True:
                 time.sleep(1.0)
@@ -193,11 +195,12 @@ def run_desktop_app(argv: list[str] | None = None) -> int:
     controller.register_desktop_hook("set_mini_player", set_mini_player)
     controller.register_desktop_hook("set_always_on_top", set_always_on_top)
     controller.register_desktop_hook("toggle_boss_hide", boss_hide)
+    controller.register_desktop_hook("quit_app", quit_app)
     controller.register_desktop_hook("tray_tooltip", tray.update_tooltip)
     controller.register_desktop_hook("reconfigure_hotkeys", hotkeys.reconfigure)
 
     window = webview.create_window(
-        title=f"Magic Music Player v{__version__}",
+        title=f"Voltra v{__version__}",
         url=server.app_url,
         width=1260,
         height=790,
@@ -219,19 +222,35 @@ def run_desktop_app(argv: list[str] | None = None) -> int:
         if controller.config_model.minimize_to_tray:
             hide_window()
 
+    icon_path = resolve_icon_path()
+
+    def on_shown() -> None:
+        if icon_path is None:
+            return
+        try:
+            native = getattr(window, "native", None)
+            if native is not None and hasattr(native, "Handle"):
+                apply_window_icon(int(native.Handle.ToInt64()), icon_path)
+        except Exception as exc:
+            logger.debug("on_shown icon apply skipped: %s", exc)
+
     window.events.closing += on_closing
     window.events.minimized += on_minimized
+    window.events.shown += on_shown
 
     tray.start()
     hotkeys.start()
 
     try:
         storage_dir = ensure_dir(get_app_dir() / "webview2")
-        webview.start(
-            gui="edgechromium",
-            storage_path=str(storage_dir),
-            private_mode=False,
-        )
+        start_kwargs: dict[str, Any] = {
+            "gui": "edgechromium",
+            "storage_path": str(storage_dir),
+            "private_mode": False,
+        }
+        if icon_path is not None:
+            start_kwargs["icon"] = str(icon_path)
+        webview.start(**start_kwargs)
     finally:
         hotkeys.stop()
         tray.stop()

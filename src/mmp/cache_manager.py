@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 
 from .config import APP_DIR, ensure_dir
 from .logging_config import get_logger
+from .net import open_url
 
 logger = get_logger("cache")
 
@@ -71,9 +72,15 @@ def _read_file_head(path: Path, size: int = 128) -> bytes:
 class AudioCacheManager:
     """Manages an on-disk LRU audio cache for transparent offline playback."""
 
-    def __init__(self, cache_dir: Path | None = None, max_size_bytes: int = 1024 * 1024 * 1024) -> None:
+    def __init__(
+        self,
+        cache_dir: Path | None = None,
+        max_size_bytes: int = 1024 * 1024 * 1024,
+        proxy_url: str = "",
+    ) -> None:
         self.cache_dir = (cache_dir or (APP_DIR / "cache")).resolve()
         self.max_size_bytes = max_size_bytes
+        self.proxy_url = proxy_url
         ensure_dir(self.cache_dir)
         self._active_downloads: set[str] = set()
         self._duration_cache: dict[tuple[str, int, int], float | None] = {}
@@ -334,7 +341,7 @@ class AudioCacheManager:
 
                         req = urllib.request.Request(stream_url, headers=cur_headers)
 
-                        with urllib.request.urlopen(req, timeout=20.0) as response:
+                        with open_url(req, timeout=20.0, proxy_url=self.proxy_url) as response:
                             if _is_non_audio_content_type(response.headers.get("Content-Type")):
                                 logger.warning(
                                     "Skipping non-audio stream response for %s (Content-Type=%s)",
@@ -367,26 +374,48 @@ class AudioCacheManager:
                             if expected_total is None and status != 206 and cl_header and cl_header.isdigit():
                                 expected_total = downloaded + int(cl_header)
 
+                            resp_cl: int | None = int(cl_header) if (cl_header and cl_header.isdigit()) else None
                             bytes_read_this_attempt = 0
                             is_first_chunk = downloaded == 0
-                            with open(part_target, mode) as out_file:
-                                while True:
-                                    chunk = response.read(64 * 1024)
-                                    if not chunk:
+                            read_fn = getattr(response, "read1", response.read)
+                            pending_buf = bytearray()
+                            flush_threshold = _CACHE_RANGE_CHUNK_BYTES
+
+                            def _flush_pending(open_mode: str) -> None:
+                                if not pending_buf:
+                                    return
+                                with open(part_target, open_mode) as out_file:
+                                    out_file.write(pending_buf)
+                                pending_buf.clear()
+
+                            cur_mode = mode
+                            while True:
+                                if resp_cl is not None and bytes_read_this_attempt >= resp_cl:
+                                    break
+                                to_read = 64 * 1024
+                                if resp_cl is not None:
+                                    to_read = min(to_read, resp_cl - bytes_read_this_attempt)
+                                chunk = read_fn(to_read)
+                                if not chunk:
+                                    break
+                                if is_first_chunk:
+                                    is_first_chunk = False
+                                    if _has_non_audio_header(chunk):
+                                        logger.warning(
+                                            "Aborting stream cache for %s: payload header is playlist/HTML",
+                                            track_id,
+                                        )
+                                        non_audio_abort = True
                                         break
-                                    if is_first_chunk:
-                                        is_first_chunk = False
-                                        if _has_non_audio_header(chunk):
-                                            logger.warning(
-                                                "Aborting stream cache for %s: payload header is playlist/HTML",
-                                                track_id,
-                                            )
-                                            non_audio_abort = True
-                                            break
-                                    out_file.write(chunk)
-                                    chunk_len = len(chunk)
-                                    downloaded += chunk_len
-                                    bytes_read_this_attempt += chunk_len
+                                pending_buf.extend(chunk)
+                                chunk_len = len(chunk)
+                                downloaded += chunk_len
+                                bytes_read_this_attempt += chunk_len
+                                if len(pending_buf) >= flush_threshold:
+                                    _flush_pending(cur_mode)
+                                    cur_mode = "ab"
+                            if not non_audio_abort and pending_buf:
+                                _flush_pending(cur_mode)
 
                         if non_audio_abort:
                             break

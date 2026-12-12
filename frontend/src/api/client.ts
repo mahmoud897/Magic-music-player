@@ -7,6 +7,7 @@ import type {
   LyricsPayload,
   PlaylistSummary,
   Track,
+  UpdateInfo,
 } from "../types/mmp";
 
 function resolveAuthToken(): string {
@@ -143,7 +144,7 @@ export const api = {
       method: "POST",
     }),
   importPlaylistUrl: (url: string) =>
-    apiFetch<{ playlist: PlaylistSummary; tracks: Track[] }>("/api/playlists/import", {
+    apiFetch<{ playlist: PlaylistSummary; tracks: Track[]; truncated?: boolean }>("/api/playlists/import", {
       method: "POST",
       body: JSON.stringify({ url }),
     }),
@@ -181,7 +182,8 @@ export const api = {
     apiFetch("/api/downloads/cancel", { method: "POST", body: JSON.stringify({ track_id }) }),
   retryDownload: (track_id: string) =>
     apiFetch("/api/downloads/retry", { method: "POST", body: JSON.stringify({ track_id }) }),
-  clearDownloads: () => apiFetch("/api/downloads/clear", { method: "POST" }),
+  clearDownloads: () =>
+    apiFetch<{ ok: boolean; downloads?: DownloadsState }>("/api/downloads/clear", { method: "POST" }),
   openDownloadFolder: () => apiFetch("/api/downloads/open-folder", { method: "POST" }),
   showDownloadFile: (path: string) =>
     apiFetch("/api/downloads/show-file", { method: "POST", body: JSON.stringify({ path }) }),
@@ -249,5 +251,19 @@ export const api = {
     apiFetch<{ always_on_top: boolean }>("/api/desktop/always-on-top", {
       method: "POST",
       body: JSON.stringify({ enabled }),
+    }),
+  openExternalUrl: (url: string) =>
+    apiFetch<{ ok: boolean }>("/api/desktop/open-url", {
+      method: "POST",
+      body: JSON.stringify({ url }),
+    }),
+  quitApp: () => apiFetch<{ ok: boolean }>("/api/desktop/quit", { method: "POST" }),
+
+  checkUpdates: (force = false) =>
+    apiFetch<UpdateInfo>(`/api/updates/check${force ? "?force=1" : ""}`),
+  dismissUpdate: (version: string) =>
+    apiFetch<{ ok: boolean; dismissed_update_version: string }>("/api/updates/dismiss", {
+      method: "POST",
+      body: JSON.stringify({ version }),
     }),
 };

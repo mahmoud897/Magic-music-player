@@ -1,12 +1,15 @@
 import {
+  AlertCircle,
+  CheckCircle2,
+  Download,
   Heart,
   ListMusic,
   Loader2,
   Mic2,
   Minimize2,
-  Music2,
   Pause,
   Play,
+  RefreshCw,
   Repeat,
   Repeat1,
   Shuffle,
@@ -16,43 +19,117 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import { useState } from "react";
-import { api, thumbProxyUrl } from "../api/client";
+import { useEffect, useRef, useState } from "react";
+import { api } from "../api/client";
 import { useAppStore } from "../store/useAppStore";
 import { formatDuration, sourceBadgeMeta } from "../utils/format";
+import { TrackArtwork } from "./TrackArtwork";
+import { VoltBoltLoader, VoltWave } from "./VoltEffects";
+import { VoltSlider } from "./VoltSlider";
 
 export function PlayerBar() {
   const playback = useAppStore((s) => s.playback);
   const settings = useAppStore((s) => s.settings);
   const rightPanel = useAppStore((s) => s.rightPanel);
+  const downloadedIds = useAppStore((s) => s.downloadedIds);
+  const downloadTasks = useAppStore((s) => s.downloads.tasks);
   const toggleRightPanel = useAppStore((s) => s.toggleRightPanel);
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
+  const setRematchTrack = useAppStore((s) => s.setRematchTrack);
+  const addToast = useAppStore((s) => s.addToast);
 
   const [seekingPos, setSeekingPos] = useState<number | null>(null);
+  const seekingRef = useRef<number | null>(null);
   const [speedOpen, setSpeedOpen] = useState(false);
+
+  // Optimistic local volume draft with lightweight throttle so dragging doesn't hammer SQLite
+  const [volDraft, setVolDraft] = useState<number | null>(null);
+  const volTimerRef = useRef<number | null>(null);
+  const latestVolRef = useRef<number>(70);
+
+  const commitSeek = (pos?: number | null) => {
+    const val = pos !== undefined ? pos : seekingRef.current;
+    if (val !== null) {
+      seekingRef.current = null;
+      setSeekingPos(null);
+      api.seek(val).catch(() => {});
+    }
+  };
+
+  useEffect(() => {
+    const onWindowPointerUp = () => {
+      if (seekingRef.current !== null) {
+        commitSeek();
+      }
+    };
+    window.addEventListener("pointerup", onWindowPointerUp);
+    return () => window.removeEventListener("pointerup", onWindowPointerUp);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (volTimerRef.current !== null) {
+        window.clearTimeout(volTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleVolumeChange = (nextVol: number) => {
+    setVolDraft(nextVol);
+    latestVolRef.current = nextVol;
+    if (volTimerRef.current === null) {
+      volTimerRef.current = window.setTimeout(() => {
+        volTimerRef.current = null;
+        api.setVolume(latestVolRef.current).catch(() => {});
+        setVolDraft(null);
+      }, 65);
+    }
+  };
 
   const track = playback.track;
   const maxVol = settings?.max_volume ?? 100;
   const duration = playback.duration || track?.duration || 0;
   const displayPos = seekingPos !== null ? seekingPos : playback.position;
-  const thumbSrc = settings?.show_thumbnails !== false ? thumbProxyUrl(track?.thumbnail_url) : null;
+  const showThumbs = settings?.show_thumbnails !== false;
   const badge = track ? sourceBadgeMeta(track.source) : null;
   const isBusy = playback.status === "loading" || playback.status === "resolving";
+  const isPlaying = playback.status === "playing" && !playback.paused;
+  const isError = playback.status === "error";
+  const showVisualizer = settings?.show_visualizer !== false;
+
+  const isDownloaded =
+    track != null &&
+    (downloadedIds.has(track.id) ||
+      Boolean(track.external_id && downloadedIds.has(track.external_id)) ||
+      track.source.toLowerCase() === "local");
+  const activeTask =
+    track != null
+      ? downloadTasks.find(
+          (t) =>
+            (t.status === "queued" || t.status === "downloading" || t.status === "processing") &&
+            (t.track.id === track.id ||
+              t.track.external_id === track.id ||
+              (track.external_id && t.track.external_id === track.external_id))
+        )
+      : undefined;
+  const canRematch =
+    track != null &&
+    Boolean(
+      track.external_id ||
+        track.webpage_url.startsWith("spotify:") ||
+        track.webpage_url.startsWith("deezer:") ||
+        track.webpage_url.startsWith("apple:")
+    );
 
   const rtlDir = settings?.rtl_mode === "rtl" ? "rtl" : settings?.rtl_mode === "ltr" ? "ltr" : "auto";
+  const displayedVol = volDraft !== null ? volDraft : playback.muted ? 0 : playback.volume;
 
   return (
     <footer className="relative z-30 flex h-[78px] shrink-0 items-center justify-between gap-4 bg-[var(--bg-player)] px-4 border-t border-[var(--border-subtle)] select-none">
       {/* Left: Now Playing Track Info */}
-      <div className="flex w-[28%] min-w-[210px] items-center gap-3">
+      <div className="flex w-[30%] min-w-[230px] items-center gap-3">
         <div className="relative h-12 w-12 shrink-0 overflow-hidden rounded-lg bg-[var(--bg-rail)] shadow-sm">
-          {thumbSrc ? (
-            <img src={thumbSrc} alt="" className="h-full w-full object-cover" />
-          ) : (
-            <div className="flex h-full w-full items-center justify-center text-[var(--text-muted)]">
-              <Music2 className="h-5 w-5" />
-            </div>
-          )}
+          <TrackArtwork url={track?.thumbnail_url} enabled={showThumbs} iconClassName="h-5 w-5" />
         </div>
 
         <div className="min-w-0 flex-1">
@@ -60,18 +137,35 @@ export function PlayerBar() {
             <span dir={rtlDir} className="truncate text-sm font-semibold text-[var(--text-primary)]">
               {track ? track.title : "Nothing playing"}
             </span>
+            {isPlaying && showVisualizer ? (
+              <VoltWave active className="h-3 shrink-0 ml-0.5" />
+            ) : isBusy ? (
+              <VoltBoltLoader className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+            ) : null}
           </div>
           <div className="flex items-center gap-2 text-xs text-[var(--text-muted)] min-w-0">
-            <span dir={rtlDir} className="truncate">
-              {playback.status === "resolving"
-                ? "Finding ad-free audio..."
-                : playback.status === "loading"
-                ? "Loading stream..."
-                : track
-                ? track.artist
-                : "Search or import a playlist"}
-            </span>
-            {badge ? (
+            {isError ? (
+              <button
+                type="button"
+                onClick={() => api.togglePause().catch(() => {})}
+                className="inline-flex items-center gap-1 text-[var(--danger)] hover:underline cursor-pointer truncate"
+                title="Playback failed — click to retry"
+              >
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                <span>Playback error · Click to retry</span>
+              </button>
+            ) : (
+              <span dir={rtlDir} className="truncate">
+                {playback.status === "resolving"
+                  ? "Finding ad-free audio..."
+                  : playback.status === "loading"
+                  ? "Loading stream..."
+                  : track
+                  ? track.artist
+                  : "Search or import a playlist"}
+              </span>
+            )}
+            {badge && !isError ? (
               <span
                 className="shrink-0 rounded px-1.5 py-0.2 text-[10px] font-semibold text-white"
                 style={{ backgroundColor: badge.color }}
@@ -79,7 +173,7 @@ export function PlayerBar() {
                 {badge.label}
               </span>
             ) : null}
-            {playback.playing_offline ? (
+            {playback.playing_offline && !isError ? (
               <span className="shrink-0 rounded bg-[var(--success)]/20 px-1.5 py-0.2 text-[10px] font-semibold text-[var(--success)]">
                 Offline
               </span>
@@ -88,23 +182,73 @@ export function PlayerBar() {
         </div>
 
         {track ? (
-          <button
-            type="button"
-            title={playback.is_favorite ? "Remove from Favorites" : "Save to Favorites"}
-            onClick={() => api.toggleFavorite(track).catch(() => {})}
-            className={`shrink-0 rounded-md p-1.5 transition-colors cursor-pointer ${
-              playback.is_favorite
-                ? "text-[var(--danger)]"
-                : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            <Heart className={`h-4 w-4 ${playback.is_favorite ? "fill-current" : ""}`} />
-          </button>
+          <div className="flex items-center gap-0.5 shrink-0">
+            <button
+              type="button"
+              title={playback.is_favorite ? "Remove from Favorites" : "Save to Favorites"}
+              onClick={() => api.toggleFavorite(track).catch(() => {})}
+              className={`rounded-md p-1.5 transition-colors cursor-pointer ${
+                playback.is_favorite
+                  ? "text-[var(--danger)]"
+                  : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              <Heart className={`h-4 w-4 ${playback.is_favorite ? "fill-current" : ""}`} />
+            </button>
+
+            <button
+              type="button"
+              title={
+                activeTask
+                  ? `Downloading (${Math.round(activeTask.percent)}%)`
+                  : isDownloaded
+                  ? "Downloaded (Offline Ready)"
+                  : "Download current track"
+              }
+              onClick={async () => {
+                try {
+                  await api.startDownload(track);
+                  addToast(
+                    isDownloaded ? `Already downloaded: ${track.title}` : `Queued download: ${track.title}`,
+                    isDownloaded ? "success" : "info"
+                  );
+                } catch (err: any) {
+                  addToast(err?.message || "Download failed", "error");
+                }
+              }}
+              className={`rounded-md p-1.5 transition-colors cursor-pointer ${
+                isDownloaded
+                  ? "text-[var(--success)]"
+                  : activeTask
+                  ? "text-[var(--accent)]"
+                  : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              {activeTask ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : isDownloaded ? (
+                <CheckCircle2 className="h-4 w-4" />
+              ) : (
+                <Download className="h-4 w-4" />
+              )}
+            </button>
+
+            {canRematch ? (
+              <button
+                type="button"
+                title="Change Ad-Free Audio Match"
+                onClick={() => setRematchTrack(track)}
+                className="rounded-md p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+              </button>
+            ) : null}
+          </div>
         ) : null}
       </div>
 
       {/* Center: Transport Controls + Seek Bar */}
-      <div className="flex max-w-[46%] flex-1 flex-col items-center gap-1.5">
+      <div className="flex max-w-[44%] flex-1 flex-col items-center gap-1.5">
         <div className="flex items-center gap-3">
           <button
             type="button"
@@ -132,10 +276,12 @@ export function PlayerBar() {
             type="button"
             title="Play / Pause (Space)"
             onClick={() => api.togglePause().catch(() => {})}
-            className="flex h-9 w-9 items-center justify-center rounded-full bg-[var(--text-primary)] text-[var(--bg-rail)] shadow hover:scale-105 transition-transform cursor-pointer"
+            className={`flex h-9 w-9 items-center justify-center rounded-full bg-[var(--text-primary)] text-[var(--bg-rail)] shadow hover:scale-105 transition-transform cursor-pointer ${
+              isBusy ? "volt-ring-pulse" : ""
+            }`}
           >
             {isBusy ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
+              <VoltBoltLoader className="h-4 w-4 text-[var(--accent)]" />
             ) : playback.paused ? (
               <Play className="h-4 w-4 fill-current translate-x-0.5" />
             ) : (
@@ -168,26 +314,20 @@ export function PlayerBar() {
 
         <div className="flex w-full items-center gap-2.5 text-[11px] tabular-nums text-[var(--text-muted)]">
           <span className="w-10 text-right">{formatDuration(displayPos)}</span>
-          <input
-            type="range"
+          <VoltSlider
             min={0}
             max={Math.max(1, duration)}
             step={0.5}
             value={Math.min(displayPos, Math.max(1, duration))}
-            onChange={(e) => setSeekingPos(Number(e.target.value))}
-            onMouseUp={() => {
-              if (seekingPos !== null) {
-                api.seek(seekingPos).catch(() => {});
-                setSeekingPos(null);
-              }
+            loading={isBusy}
+            active={isPlaying}
+            ariaLabel="Playback position"
+            onChange={(v) => {
+              seekingRef.current = v;
+              setSeekingPos(v);
             }}
-            onTouchEnd={() => {
-              if (seekingPos !== null) {
-                api.seek(seekingPos).catch(() => {});
-                setSeekingPos(null);
-              }
-            }}
-            className="discord-range flex-1"
+            onCommit={() => commitSeek()}
+            className="flex-1"
           />
           <span className="w-10">{formatDuration(duration)}</span>
         </div>
@@ -276,20 +416,34 @@ export function PlayerBar() {
             onClick={() => api.toggleMute().catch(() => {})}
             className="rounded p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
           >
-            {playback.muted || playback.volume === 0 ? (
+            {playback.muted || displayedVol === 0 ? (
               <VolumeX className="h-4 w-4 text-[var(--danger)]" />
             ) : (
               <Volume2 className="h-4 w-4" />
             )}
           </button>
-          <input
-            type="range"
+          <VoltSlider
             min={0}
             max={maxVol}
-            value={playback.muted ? 0 : playback.volume}
-            onChange={(e) => api.setVolume(Number(e.target.value)).catch(() => {})}
-            title={`Volume: ${playback.muted ? 0 : playback.volume}%`}
-            className="discord-range w-20"
+            step={1}
+            value={displayedVol}
+            active={!playback.muted && displayedVol > 0}
+            boostThreshold={100}
+            title={`Volume: ${displayedVol}%`}
+            ariaLabel="Volume"
+            compact
+            onChange={(v) => handleVolumeChange(v)}
+            onCommit={() => {
+              if (volTimerRef.current !== null) {
+                window.clearTimeout(volTimerRef.current);
+                volTimerRef.current = null;
+              }
+              if (volDraft !== null) {
+                api.setVolume(volDraft).catch(() => {});
+                setVolDraft(null);
+              }
+            }}
+            className="w-24"
           />
         </div>
 

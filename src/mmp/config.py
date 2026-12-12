@@ -45,11 +45,48 @@ else:
     PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
+def _is_dir_writable(path: Path) -> bool:
+    """Return True if we can create/write inside `path` (or its nearest existing parent)."""
+    probe_parent = path
+    while not probe_parent.exists() and probe_parent != probe_parent.parent:
+        probe_parent = probe_parent.parent
+    try:
+        ensure_dir(path)
+        probe = path / ".mmp_write_probe"
+        probe.write_text("", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def _user_data_fallback_dir() -> Path:
+    appdata = os.environ.get("APPDATA") or os.environ.get("LOCALAPPDATA")
+    if appdata:
+        return Path(appdata) / "MagicMusicPlayer"
+    return Path.home() / ".magic_music_player"
+
+
+def _default_downloads_dir() -> Path:
+    portable = PROJECT_ROOT / "downloads"
+    if not getattr(sys, "frozen", False):
+        return portable
+    if _is_dir_writable(portable):
+        return portable
+    music = Path.home() / "Music" / "MagicMusicPlayer"
+    return music
+
+
 def get_app_dir() -> Path:
     env_dir = os.environ.get("MMP_CONFIG_DIR")
     if env_dir:
         return Path(env_dir)
-    return PROJECT_ROOT / ".mmp_config"
+    portable = PROJECT_ROOT / ".mmp_config"
+    if not getattr(sys, "frozen", False):
+        return portable
+    if _is_dir_writable(portable):
+        return portable
+    return _user_data_fallback_dir()
 
 
 def get_config_file() -> Path:
@@ -58,7 +95,7 @@ def get_config_file() -> Path:
 
 APP_DIR = get_app_dir()
 CONFIG_FILE = get_config_file()
-DEFAULT_DOWNLOAD_DIR = PROJECT_ROOT / "downloads"
+DEFAULT_DOWNLOAD_DIR = _default_downloads_dir()
 
 VALID_THEMES = ("discord_dark", "midnight_oled", "graphite", "light")
 VALID_ACCENTS = ("blurple", "refined_blue", "violet", "teal", "emerald", "rose", "amber")
@@ -194,6 +231,8 @@ class AppConfig:
     request_timeout_sec: int = 12
     stream_retries: int = 2
     cookies_from_browser: str = "none"
+    check_updates_on_launch: bool = True
+    dismissed_update_version: str = ""
 
     def __post_init__(self) -> None:
         self.validate_and_clamp()
@@ -295,12 +334,15 @@ class AppConfig:
         self.request_timeout_sec = _clamp_int(self.request_timeout_sec, 5, 30, 12)
         self.stream_retries = _clamp_int(self.stream_retries, 1, 5, 2)
         self.cookies_from_browser = _choice(self.cookies_from_browser, VALID_COOKIES_BROWSERS, "none")
+        self.check_updates_on_launch = bool(self.check_updates_on_launch)
+        self.dismissed_update_version = str(self.dismissed_update_version or "").strip()
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], default_dir: Path | None = None) -> "AppConfig":
         base_dir = default_dir or DEFAULT_DOWNLOAD_DIR
         raw_download_dir = Path(data.get("download_dir") or base_dir)
-        if ("pytest" in str(raw_download_dir) or not raw_download_dir.exists()) and base_dir.exists():
+        # Only reset pytest temp paths; preserve user-chosen external/custom paths even if unmounted at launch.
+        if "pytest" in str(raw_download_dir).lower() and base_dir.exists():
             raw_download_dir = base_dir
 
         kwargs: dict[str, Any] = {"download_dir": raw_download_dir}
@@ -379,7 +421,8 @@ class AppConfig:
     def ensure_download_dir(self) -> Path:
         try:
             ensure_dir(self.download_dir)
+            return self.download_dir
         except OSError:
-            self.download_dir = DEFAULT_DOWNLOAD_DIR
-            ensure_dir(self.download_dir)
-        return self.download_dir
+            fallback = _default_downloads_dir()
+            ensure_dir(fallback)
+            return fallback

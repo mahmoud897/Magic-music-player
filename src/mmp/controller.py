@@ -41,6 +41,7 @@ from .queue_manager import PlaybackQueue, RepeatMode
 from .search import ProviderSearchStatus, SearchOptions, SearchService, StreamExtractor
 from .suggestions import SuggestionService
 from .thumbnails import ThumbnailService
+from .updater import UpdateCheckerService
 
 logger = get_logger("controller")
 
@@ -65,12 +66,13 @@ class MMPController:
         self.cache_manager = AudioCacheManager(
             get_app_dir() / "cache",
             max_size_bytes=self.config_model.cache_max_mb * 1024 * 1024,
+            proxy_url=self.config_model.proxy_url,
         )
         self.worker = AsyncWorker()
         self.search_service = search_service or SearchService(
             limit_per_source=self.config_model.search_results_per_source
         )
-        self.suggestion_service = SuggestionService()
+        self.suggestion_service = SuggestionService(proxy_url=self.config_model.proxy_url)
         self.stream_extractor = stream_extractor or StreamExtractor()
         self.playlist_importer = PlaylistImporterService(
             proxy_url=self.config_model.proxy_url,
@@ -78,12 +80,21 @@ class MMPController:
         )
         self.match_resolver = TrackMatchResolver(self.search_service, self.library)
         self.local_files_service = LocalFilesService()
-        self.lyrics_service = LyricsService()
+        self.lyrics_service = LyricsService(
+            proxy_url=self.config_model.proxy_url,
+            timeout_sec=float(min(8, self.config_model.request_timeout_sec)),
+        )
+        self.update_checker = UpdateCheckerService(
+            current_version=__version__,
+            proxy_url=self.config_model.proxy_url,
+            timeout_sec=float(min(10, self.config_model.request_timeout_sec)),
+        )
+        self.latest_update: dict[str, Any] | None = None
         self.thumbnails = ThumbnailService(get_app_dir() / "thumbs")
 
         self.player = player or AudioPlayer(
-            on_track_end=self._on_player_track_end,
-            on_track_error=self._on_player_track_error,
+            on_track_end=self._dispatch_player_track_end,
+            on_track_error=self._dispatch_player_track_error,
         )
         self.queue = PlaybackQueue()
         self.prefetch_manager = PrefetchManager(
@@ -113,6 +124,8 @@ class MMPController:
         self._pending_restore_track_id: str | None = None
         self._track_retry_count: int = 0
         self._track_last_retry_pos: float = -1.0
+        self._consecutive_error_count: int = 0
+        self._fade_generation: int = 0
         self._last_prefetch_check: tuple[str | None, float] = (None, 0.0)
         self._is_closed: bool = False
 
@@ -127,7 +140,7 @@ class MMPController:
         self._search_generation: int = 0
         self.last_search_results: list[Track] = []
         self.last_search_query: str = ""
-        self.local_tracks: list[Track] = []
+        self.local_tracks: list[Track] = self.library.get_persisted_local_tracks()
 
         # Desktop state
         self.mini_player_mode: bool = False
@@ -141,6 +154,7 @@ class MMPController:
         self.queue.set_shuffle(self.library.get_setting("shuffle", "0") == "1")
         self._apply_config_to_services()
         self._restore_saved_session()
+        self._schedule_startup_tasks()
 
         # Smart push tick thread (only emits ticks while actively playing)
         self._tick_stop = threading.Event()
@@ -187,14 +201,27 @@ class MMPController:
 
     def _apply_config_to_services(self) -> None:
         cfg = self.config_model
+        prev_proxy = getattr(self.stream_extractor, "proxy_url", "")
+        prev_cookies = getattr(self.stream_extractor, "cookies_from_browser", "none")
+
         self.search_service.limit_per_source = cfg.search_results_per_source
         self.search_service.proxy_url = cfg.proxy_url
         self.search_service.timeout_sec = float(cfg.request_timeout_sec)
+
+        self.suggestion_service.proxy_url = cfg.proxy_url
+
+        self.lyrics_service.proxy_url = cfg.proxy_url
+        self.lyrics_service.timeout_sec = float(min(8, cfg.request_timeout_sec))
+
+        self.update_checker.proxy_url = cfg.proxy_url
+        self.update_checker.timeout_sec = float(min(10, cfg.request_timeout_sec))
 
         self.stream_extractor.stream_quality = cfg.stream_quality
         self.stream_extractor.proxy_url = cfg.proxy_url
         self.stream_extractor.cookies_from_browser = cfg.cookies_from_browser
         self.stream_extractor.socket_timeout = float(max(8, cfg.request_timeout_sec))
+        if prev_proxy != cfg.proxy_url or prev_cookies != cfg.cookies_from_browser:
+            self.stream_extractor.clear_cache()
 
         self.playlist_importer.proxy_url = cfg.proxy_url
         self.playlist_importer.timeout_sec = float(cfg.request_timeout_sec)
@@ -202,8 +229,11 @@ class MMPController:
         self.playlist_importer.spotify_client_secret = cfg.spotify_client_secret
 
         self.cache_manager.max_size_bytes = cfg.cache_max_mb * 1024 * 1024
+        self.cache_manager.proxy_url = cfg.proxy_url
         self.download_manager.set_max_concurrent(cfg.max_concurrent_downloads)
 
+        if hasattr(self.player, "set_proxy_url"):
+            self.player.set_proxy_url(cfg.proxy_url)
         self.player.set_max_volume(cfg.max_volume)
         self.player.set_volume(0 if self._muted else self._volume)
         self.player.set_loop(self.queue.repeat_mode == RepeatMode.ONE)
@@ -226,17 +256,82 @@ class MMPController:
         tracks = [Track.from_dict(item) for item in raw_tracks if isinstance(item, dict)]
         if not tracks:
             return
-        for tr in tracks:
-            self.queue.add(tr)
         idx = int(session.get("current_index") or 0)
-        if 0 <= idx < len(self.queue):
-            self.queue.jump_to(idx)
-            self.current_track = self.queue.current
+        restored = self.queue.load_tracks(tracks, current_index=idx, apply_shuffle=False)
+        if restored is not None:
+            self.current_track = restored
             pos = float(session.get("position") or 0.0)
-            if pos > 0 and self.current_track:
+            if pos > 0:
                 self._pending_restore_position = pos
-                self._pending_restore_track_id = self.current_track.id
+                self._pending_restore_track_id = restored.id
                 self.player._last_position = pos
+
+    def _schedule_startup_tasks(self) -> None:
+        if self.config_model.autoplay_on_launch and self.current_track is not None:
+            def _auto_start() -> None:
+                if not self._is_closed and self.playback_status == "idle" and self.current_track is not None:
+                    self._begin_playback(self.current_track)
+
+            t_play = threading.Timer(0.5, _auto_start)
+            t_play.daemon = True
+            t_play.start()
+
+        playlists = self.library.list_playlists()
+        to_sync = [
+            p
+            for p in playlists
+            if p.source_url and (self.config_model.playlist_auto_sync == "on_launch" or p.auto_sync)
+        ]
+        if to_sync:
+            def _bg_sync() -> None:
+                for pl in to_sync:
+                    if self._is_closed:
+                        break
+                    try:
+                        self.sync_playlist(pl.id)
+                    except Exception as exc:
+                        logger.debug("Auto-sync skipped for %s: %s", pl.name, exc)
+
+            t_sync = threading.Timer(2.0, lambda: threading.Thread(target=_bg_sync, name="mmp-autosync", daemon=True).start())
+            t_sync.daemon = True
+            t_sync.start()
+
+        if self.config_model.check_updates_on_launch:
+            def _bg_update_check() -> None:
+                if self._is_closed:
+                    return
+                try:
+                    info = self.update_checker.check_sync(force=False)
+                    if self._is_closed:
+                        return
+                    if (
+                        info.update_available
+                        and info.latest_version
+                        and info.latest_version != self.config_model.dismissed_update_version
+                    ):
+                        self.latest_update = info.to_dict()
+                        self.emit("update_available", self.latest_update)
+                except Exception as exc:
+                    logger.debug("Startup update check skipped: %s", exc)
+
+            t_upd = threading.Timer(
+                3.5,
+                lambda: threading.Thread(target=_bg_update_check, name="mmp-update-check", daemon=True).start(),
+            )
+            t_upd.daemon = True
+            t_upd.start()
+
+    def _dispatch_player_track_end(self) -> None:
+        """Dispatch mpv end-file callback off libmpv's C event thread."""
+        if self._is_closed:
+            return
+        threading.Thread(target=self._on_player_track_end, name="mmp-eof", daemon=True).start()
+
+    def _dispatch_player_track_error(self, error_msg: str) -> None:
+        """Dispatch mpv error callback off libmpv's C event thread."""
+        if self._is_closed:
+            return
+        threading.Thread(target=self._on_player_track_error, args=(error_msg,), name="mmp-err", daemon=True).start()
 
     def register_desktop_hook(self, name: str, fn: Callable[..., Any]) -> None:
         self._desktop_hooks[name] = fn
@@ -283,16 +378,16 @@ class MMPController:
 
             try:
                 st = self.player.state()
-                self.emit(
-                    "playback_tick",
-                    {
-                        "position": round(st.position, 2),
-                        "duration": round(st.duration or float(getattr(self.current_track, "duration", 0) or 0), 2),
-                        "paused": st.paused,
-                        "volume": st.volume,
-                        "status": "paused" if st.paused else "playing",
-                    },
-                )
+                tick_payload: dict[str, Any] = {
+                    "position": round(st.position, 2),
+                    "duration": round(st.duration or float(getattr(self.current_track, "duration", 0) or 0), 2),
+                    "paused": st.paused,
+                    "volume": st.volume,
+                    "status": "paused" if st.paused else "playing",
+                }
+                if self._sleep_timer_end_time is not None or self._sleep_timer_end_of_track:
+                    tick_payload["sleep_timer"] = self.get_sleep_timer_state()
+                self.emit("playback_tick", tick_payload)
                 if not st.paused and st.duration > 0 and (st.duration - st.position) < 30.0:
                     tid = self.current_track.id if self.current_track else None
                     last_id, last_at = self._last_prefetch_check
@@ -362,6 +457,16 @@ class MMPController:
             },
         )
 
+    def _emit_history_state(self) -> None:
+        """Lightweight history broadcast on track start without triggering full playlist refetches."""
+        self.emit(
+            "history_updated",
+            {
+                "recent": [t.to_dict() for t in self.library.recent_plays(50)],
+                "most_played": [t.to_dict() for t in self.library.most_played(50)],
+            },
+        )
+
     # ---------------- Full State Hydration ----------------
 
     def get_full_state(self) -> dict[str, Any]:
@@ -409,6 +514,7 @@ class MMPController:
                 "mini_player": self.mini_player_mode,
                 "always_on_top": self.always_on_top,
             },
+            "update": self.latest_update,
         }
 
     # ---------------- Search & Suggestions ----------------
@@ -530,15 +636,14 @@ class MMPController:
 
     def play_track(self, track: Track, *, replace_queue_with: list[Track] | None = None, queue_index: int = 0) -> None:
         if replace_queue_with is not None:
-            self.queue.clear()
-            for tr in replace_queue_with:
-                self.queue.add(tr)
-            if 0 <= queue_index < len(self.queue):
-                self.queue.jump_to(queue_index)
+            loaded = self.queue.load_tracks(replace_queue_with, current_index=queue_index, apply_shuffle=True)
+            if loaded is not None:
+                track = loaded
         else:
             self.queue.play_now(track)
         self._track_retry_count = 0
         self._track_last_retry_pos = -1.0
+        self._consecutive_error_count = 0
         self._begin_playback(track)
         self._emit_queue_state()
 
@@ -605,6 +710,8 @@ class MMPController:
             resolved = future.result()
         except Exception as exc:
             logger.warning("External match resolution failed for %s: %s", original.title, exc)
+            if self._try_auto_skip_on_error(original, f"No ad-free match found for {original.title}") is True:
+                return
             self.playback_status = "error"
             self.toast(f"No ad-free match found for {original.title}", "error")
             self._emit_playback_state()
@@ -657,6 +764,10 @@ class MMPController:
             stream = future.result()
         except Exception as exc:
             logger.error("Stream extraction failed: %s", exc)
+            if self.current_track is not None and self._try_auto_skip_on_error(
+                self.current_track, f"Unavailable track skipped: {self.current_track.title}"
+            ) is True:
+                return
             self.playback_status = "error"
             self.toast(f"Playback failed: {str(exc)[:80]}", "error")
             self._emit_playback_state()
@@ -689,9 +800,11 @@ class MMPController:
         expected_dur = float(track.duration) if track.duration else 0.0
         is_local = is_local_file or track.id.startswith("local:") or (track.source or "").lower() == "local"
 
-        # Soft crossfade fade-in when enabled
+        # Soft crossfade fade-in when enabled (cancellable on manual volume/mute/track change)
         target_vol = 0 if self._muted else self._volume
         cf = float(self.config_model.crossfade_seconds or 0.0)
+        fade_gen = getattr(self, "_fade_generation", 0) + 1
+        self._fade_generation = fade_gen
         if cf > 0.2 and not is_retry and target_vol > 5:
             self.player.set_volume(max(5, int(target_vol * 0.25)))
 
@@ -706,9 +819,11 @@ class MMPController:
             threading.Thread(
                 target=self.player.fade_volume,
                 args=(max(5, int(target_vol * 0.25)), target_vol, min(2.0, cf)),
+                kwargs={"cancel_check": lambda g=fade_gen: g != getattr(self, "_fade_generation", 0) or self._muted},
                 daemon=True,
             ).start()
 
+        self._consecutive_error_count = 0
         self.playback_status = "playing"
         self._tick_wake.set()
 
@@ -719,12 +834,12 @@ class MMPController:
                 logger.warning("Could not record play: %s", exc)
 
         self._emit_playback_state()
-        self._emit_library_state()
+        self._emit_history_state()
         self.prefetch_manager.check_prefetch()
 
         tray_hook = self._desktop_hooks.get("tray_tooltip")
         if tray_hook:
-            tray_hook(f"Magic Music Player — {track.artist} - {track.title}")
+            tray_hook(f"Voltra — {track.artist} - {track.title}")
 
         if (
             self.config_model.enable_stream_cache
@@ -745,6 +860,25 @@ class MMPController:
             timer.daemon = True
             timer.start()
 
+    def _try_auto_skip_on_error(self, failed_track: Track, reason_toast: str) -> bool:
+        """Advance to the next queued track on terminal failure (up to 3 consecutive skips)."""
+        err_count = getattr(self, "_consecutive_error_count", None)
+        queue = getattr(self, "queue", None)
+        if not isinstance(err_count, int) or queue is None:
+            return False
+        if err_count >= 3 or queue.repeat_mode == RepeatMode.ONE:
+            return False
+        if queue.peek_next() is None:
+            return False
+        nxt = queue.advance(ignore_repeat_one=True)
+        if nxt is None or nxt.id == failed_track.id:
+            return False
+        self._consecutive_error_count = err_count + 1
+        self.toast(reason_toast, "info")
+        self._begin_playback(nxt)
+        self._emit_queue_state()
+        return True
+
     def _on_player_track_error(self, error_msg: str) -> None:
         if self._is_closed:
             return
@@ -764,6 +898,10 @@ class MMPController:
                 self.cache_manager.remove_cached_audio(self.current_track.id)
                 self._begin_playback(self.current_track, is_retry=True)
                 return
+        if self.current_track is not None and self._try_auto_skip_on_error(
+            self.current_track, f"Skipped unplayable track: {self.current_track.title}"
+        ) is True:
+            return
         self.current_stream_url = None
         self.playback_status = "error"
         self.toast("Playback error. Press Play to retry.", "error")
@@ -803,10 +941,11 @@ class MMPController:
             return
 
         if self.config_model.auto_radio and self.current_track is not None:
+            gen = self.play_generation
             self.toast("Auto-Radio: finding similar tracks...")
             self.worker.submit(
                 self.search_service.get_related_tracks(self.current_track, limit=8),
-                self._on_auto_radio_results,
+                lambda fut, g=gen: self._on_auto_radio_results(fut, g),
             )
             return
 
@@ -814,11 +953,17 @@ class MMPController:
         self.toast("Queue finished.")
         self._emit_playback_state()
 
-    def _on_auto_radio_results(self, future: Future) -> None:
+    def _on_auto_radio_results(self, future: Future, generation: int | None = None) -> None:
+        if self._is_closed:
+            return
+        if generation is not None and generation != self.play_generation:
+            return
         try:
             related = future.result()
         except Exception:
             related = []
+        if self._is_closed or (generation is not None and generation != self.play_generation):
+            return
         if not related:
             self.playback_status = "idle"
             self._emit_playback_state()
@@ -853,6 +998,7 @@ class MMPController:
             self.toggle_pause()
 
     def stop(self) -> None:
+        self._fade_generation = getattr(self, "_fade_generation", 0) + 1
         self.player.stop()
         self.current_stream_url = None
         self.playback_status = "idle"
@@ -881,6 +1027,7 @@ class MMPController:
         self._emit_playback_state()
 
     def set_volume(self, volume: int) -> None:
+        self._fade_generation = getattr(self, "_fade_generation", 0) + 1
         vol = max(0, min(self.config_model.max_volume, int(volume)))
         self._volume = vol
         if vol > 0:
@@ -891,6 +1038,7 @@ class MMPController:
         self._emit_playback_state()
 
     def toggle_mute(self) -> None:
+        self._fade_generation = getattr(self, "_fade_generation", 0) + 1
         if self._muted:
             self._muted = False
             vol = max(1, self._pre_mute_volume)
@@ -946,7 +1094,22 @@ class MMPController:
             self._begin_playback(track)
 
     def queue_remove(self, index: int) -> None:
+        snap_before = self.queue.snapshot()
+        was_current = index == snap_before.current_index
+        was_playing = self.playback_status in ("playing", "loading", "resolving")
         if self.queue.remove_at(index):
+            if was_current:
+                replacement = self.queue.current
+                if replacement is None:
+                    self.stop()
+                    self.current_track = None
+                    self._emit_playback_state()
+                elif was_playing:
+                    self._begin_playback(replacement)
+                else:
+                    self.stop()
+                    self.current_track = replacement
+                    self._emit_playback_state()
             self._emit_queue_state()
 
     def queue_reorder(self, from_index: int, to_index: int) -> None:
@@ -1107,8 +1270,18 @@ class MMPController:
             pl = self.library.get_playlist(pl.id)
         self._emit_library_state()
         assert pl is not None
-        self.toast(f"Imported '{pl.name}' ({len(imported.tracks)} tracks)")
-        return {"playlist": pl.to_dict(), "tracks": [t.to_dict() for t in imported.tracks]}
+        if imported.truncated and imported.source_platform == "spotify":
+            self.toast(
+                f"Imported first {len(imported.tracks)} tracks of '{pl.name}' (Spotify embed limit). Add Spotify API keys in Settings for full playlists.",
+                "info",
+            )
+        else:
+            self.toast(f"Imported '{pl.name}' ({len(imported.tracks)} tracks)")
+        return {
+            "playlist": pl.to_dict(),
+            "tracks": [t.to_dict() for t in imported.tracks],
+            "truncated": imported.truncated,
+        }
 
     def import_playlist_from_file_content(self, content: str, filename: str = "playlist.m3u8") -> dict[str, Any]:
         if filename.lower().endswith(".json"):
@@ -1370,7 +1543,12 @@ class MMPController:
 
     def scan_local_files(self, probe_duration: bool = True) -> list[dict[str, Any]]:
         folders = [f["path"] for f in self.library.list_local_folders() if f.get("enabled", True)]
-        self.local_tracks = self.local_files_service.scan_folders(folders, probe_duration=probe_duration)
+        cached = self.library.load_local_tracks_cache()
+        tracks, records = self.local_files_service.scan_folders_with_cache(
+            folders, probe_duration=probe_duration, cached_by_path=cached
+        )
+        self.local_tracks = tracks
+        self.library.save_local_tracks_cache(records)
         for f in folders:
             self.library.mark_folder_scanned(f)
         out = [t.to_dict() for t in self.local_tracks]
@@ -1387,17 +1565,11 @@ class MMPController:
 
     # ---------------- Settings, EQ, Cache & Diagnostics ----------------
 
-    def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
-        prev_tray_keys = (
-            self.config_model.global_media_keys,
-            self.config_model.boss_key_enabled,
-            self.config_model.boss_key_shortcut,
-        )
-        prev_on_top = self.config_model.always_on_top
-        self.config_model.update_from_dict(patch)
-        self.config_model.save()
-        self._apply_config_to_services()
-
+    def _sync_desktop_and_emit_settings(
+        self,
+        prev_tray_keys: tuple[bool, bool, str],
+        prev_on_top: bool,
+    ) -> dict[str, Any]:
         new_tray_keys = (
             self.config_model.global_media_keys,
             self.config_model.boss_key_enabled,
@@ -1419,13 +1591,41 @@ class MMPController:
         self.emit("eq_updated", self.get_eq_state())
         return data
 
+    def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
+        prev_tray_keys = (
+            self.config_model.global_media_keys,
+            self.config_model.boss_key_enabled,
+            self.config_model.boss_key_shortcut,
+        )
+        prev_on_top = self.config_model.always_on_top
+        self.config_model.update_from_dict(patch)
+        self.config_model.save()
+        self._apply_config_to_services()
+        return self._sync_desktop_and_emit_settings(prev_tray_keys, prev_on_top)
+
+    def import_settings_json(self, raw_json: str) -> dict[str, Any]:
+        prev_tray_keys = (
+            self.config_model.global_media_keys,
+            self.config_model.boss_key_enabled,
+            self.config_model.boss_key_shortcut,
+        )
+        prev_on_top = self.config_model.always_on_top
+        self.config_model.import_json(raw_json)
+        self.config_model.save()
+        self._apply_config_to_services()
+        return self._sync_desktop_and_emit_settings(prev_tray_keys, prev_on_top)
+
     def reset_settings(self) -> dict[str, Any]:
+        prev_tray_keys = (
+            self.config_model.global_media_keys,
+            self.config_model.boss_key_enabled,
+            self.config_model.boss_key_shortcut,
+        )
+        prev_on_top = self.config_model.always_on_top
         self.config_model.reset_defaults(preserve_download_dir=True)
         self.config_model.save()
         self._apply_config_to_services()
-        data = self.config_model.to_dict()
-        self.emit("settings_updated", {"settings": data})
-        return data
+        return self._sync_desktop_and_emit_settings(prev_tray_keys, prev_on_top)
 
     def get_eq_state(self) -> dict[str, Any]:
         return {
@@ -1466,15 +1666,40 @@ class MMPController:
             self.cache_manager.clear()
             self.stream_extractor.clear_cache()
         if target in ("thumbs", "all"):
-            for p in self.thumbnails.cache_dir.glob("*.png"):
-                try:
-                    p.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            for p in self.thumbnails.cache_dir.glob("*"):
+                if p.is_file():
+                    try:
+                        p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
         if target in ("search", "all"):
             self.search_service.clear_cache()
         self.toast(f"Cleared {target} cache.")
         return self.get_diagnostics()
+
+    # ---------------- Updates ----------------
+
+    def check_for_updates(self, *, force: bool = True) -> dict[str, Any]:
+        info = self.update_checker.check_sync(force=force)
+        payload = info.to_dict()
+        if info.update_available:
+            self.latest_update = payload
+            self.emit("update_available", payload)
+        else:
+            self.latest_update = None
+            self.emit("update_available", payload)
+        return payload
+
+    def dismiss_update(self, version: str) -> None:
+        clean = str(version or "").strip()
+        if clean:
+            self.config_model.dismissed_update_version = clean
+            self.config_model.save()
+        self.latest_update = None
+        self.emit("update_dismissed", {"version": clean})
+        self.emit("settings_updated", {"settings": self.config_model.to_dict()})
+
+    # ---------------- Diagnostics & Lifecycle ----------------
 
     def get_diagnostics(self) -> dict[str, Any]:
         rss_mb = 0.0

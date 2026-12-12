@@ -125,6 +125,7 @@ class AudioPlayer:
             force_seekable=True,
         )
         self._stream_proxy: LocalStreamProxy | None = None
+        self._proxy_url: str = ""
         self._mpv.volume = 70
         self._max_volume = 100
         self._loop_enabled = False
@@ -215,6 +216,13 @@ class AudioPlayer:
                 except Exception as exc:
                     logger.warning("Error in on_track_error callback: %s", exc)
 
+    def set_proxy_url(self, proxy_url: str) -> None:
+        clean = str(proxy_url or "").strip()
+        with self._lock:
+            self._proxy_url = clean
+            if self._stream_proxy is not None:
+                self._stream_proxy.proxy_url = clean
+
     def _maybe_proxy_url(self, stream_url: str, http_headers: dict[str, str] | None) -> str:
         """Route direct HTTP(S) audio streams through bounded Range loopback proxy."""
         if not should_proxy_stream(stream_url):
@@ -223,7 +231,9 @@ class AudioPlayer:
             if getattr(self, "_shutting_down", False):
                 return stream_url
             if self._stream_proxy is None:
-                self._stream_proxy = LocalStreamProxy()
+                self._stream_proxy = LocalStreamProxy(proxy_url=getattr(self, "_proxy_url", ""))
+            else:
+                self._stream_proxy.proxy_url = getattr(self, "_proxy_url", "")
             proxy = self._stream_proxy
         return proxy.register(stream_url, headers=http_headers)
 
@@ -255,7 +265,7 @@ class AudioPlayer:
             if playback_url != stream_url:
                 self._mpv.http_proxy = ""
             else:
-                env_proxy = os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy") or ""
+                env_proxy = getattr(self, "_proxy_url", "") or os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy") or ""
                 self._mpv.http_proxy = env_proxy
         except Exception:
             pass
@@ -350,14 +360,21 @@ class AudioPlayer:
         except Exception as exc:
             logger.debug("Could not set audio device %r: %s", device_name, exc)
 
-    def fade_volume(self, start_vol: int, end_vol: int, duration_seconds: float) -> None:
+    def fade_volume(
+        self,
+        start_vol: int,
+        end_vol: int,
+        duration_seconds: float,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> None:
         steps = max(2, min(20, int(duration_seconds / 0.05)))
         if duration_seconds <= 0.05:
-            self.set_volume(end_vol)
+            if cancel_check is None or not cancel_check():
+                self.set_volume(end_vol)
             return
         step_sleep = duration_seconds / steps
         for i in range(1, steps + 1):
-            if getattr(self, "_shutting_down", False):
+            if getattr(self, "_shutting_down", False) or (cancel_check is not None and cancel_check()):
                 break
             vol = int(round(start_vol + (end_vol - start_vol) * (i / steps)))
             self.set_volume(vol)

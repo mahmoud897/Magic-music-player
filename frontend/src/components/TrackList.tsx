@@ -12,16 +12,19 @@ import {
   Play,
   Plus,
 } from "lucide-react";
-import { useRef, useState } from "react";
-import { api, thumbProxyUrl } from "../api/client";
+import { useEffect, useRef, useState } from "react";
+import { api } from "../api/client";
 import { useAppStore } from "../store/useAppStore";
 import type { Track } from "../types/mmp";
 import { formatDuration, formatViews, sourceBadgeMeta } from "../utils/format";
+import { TrackArtwork } from "./TrackArtwork";
+import { VoltBoltLoader, VoltWave } from "./VoltEffects";
 
 interface TrackListProps {
   tracks: Track[];
   emptyText?: string;
   playlistId?: string;
+  originalIndices?: number[];
   draggableReorder?: boolean;
   onReorder?: (fromIndex: number, toIndex: number) => void;
 }
@@ -30,12 +33,14 @@ export function TrackList({
   tracks,
   emptyText = "No tracks to display.",
   playlistId,
+  originalIndices,
   draggableReorder = false,
   onReorder,
 }: TrackListProps) {
   const parentRef = useRef<HTMLDivElement>(null);
   const currentTrack = useAppStore((s) => s.playback.track);
   const playbackPaused = useAppStore((s) => s.playback.paused);
+  const playbackStatus = useAppStore((s) => s.playback.status);
   const favoriteIds = useAppStore((s) => s.favoriteIds);
   const downloadedIds = useAppStore((s) => s.downloadedIds);
   const downloadTasks = useAppStore((s) => s.downloads.tasks);
@@ -45,11 +50,12 @@ export function TrackList({
   const setContextMenu = useAppStore((s) => s.setContextMenu);
   const addToast = useAppStore((s) => s.addToast);
 
-  const [plMenuTrackIdx, setPlMenuTrackIdx] = useState<number | null>(null);
+  const [plMenu, setPlMenu] = useState<{ track: Track; left: number; top: number } | null>(null);
   const [dragIdx, setDragIdx] = useState<number | null>(null);
 
   const compact = settings?.ui_density === "compact";
   const showThumbs = settings?.show_thumbnails !== false;
+  const showVisualizer = settings?.show_visualizer !== false;
   const rowHeight = compact ? 52 : 64;
 
   const virtualizer = useVirtualizer({
@@ -58,6 +64,21 @@ export function TrackList({
     estimateSize: () => rowHeight,
     overscan: 8,
   });
+
+  useEffect(() => {
+    virtualizer.measure();
+  }, [rowHeight, virtualizer]);
+
+  useEffect(() => {
+    if (!plMenu) return;
+    const close = () => setPlMenu(null);
+    window.addEventListener("mousedown", close);
+    window.addEventListener("scroll", close, true);
+    return () => {
+      window.removeEventListener("mousedown", close);
+      window.removeEventListener("scroll", close, true);
+    };
+  }, [plMenu]);
 
   if (tracks.length === 0) {
     return (
@@ -81,12 +102,19 @@ export function TrackList({
       >
         {virtualizer.getVirtualItems().map((vRow) => {
           const idx = vRow.index;
+          const truePlaylistIndex = playlistId
+            ? originalIndices
+              ? originalIndices[idx]
+              : idx
+            : undefined;
           const track = tracks[idx];
           const isCurrent =
             currentTrack != null &&
             (currentTrack.id === track.id ||
               (track.external_id != null && currentTrack.external_id === track.external_id));
-          const isPlaying = isCurrent && !playbackPaused;
+          const isPlaying = isCurrent && !playbackPaused && playbackStatus === "playing";
+          const isLoadingTrack =
+            isCurrent && (playbackStatus === "loading" || playbackStatus === "resolving");
           const isFav = favoriteIds.has(track.id);
           const isDownloaded =
             downloadedIds.has(track.id) ||
@@ -100,7 +128,6 @@ export function TrackList({
                 (track.external_id && t.track.external_id === track.external_id))
           );
           const badge = sourceBadgeMeta(track.source);
-          const thumbSrc = showThumbs ? thumbProxyUrl(track.thumbnail_url) : null;
           const views = formatViews(track.views);
 
           return (
@@ -132,7 +159,7 @@ export function TrackList({
                   x: e.clientX,
                   y: e.clientY,
                   playlistId,
-                  playlistIndex: playlistId ? idx : undefined,
+                  playlistIndex: truePlaylistIndex,
                 });
               }}
               onDoubleClick={() => api.playTrack(track, tracks, idx).catch(() => {})}
@@ -162,13 +189,15 @@ export function TrackList({
                 }}
                 className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-xs font-medium text-[var(--text-muted)] hover:bg-[var(--accent)] hover:text-white transition-colors cursor-pointer"
               >
-                {isPlaying ? (
+                {isLoadingTrack ? (
+                  <VoltBoltLoader className="h-4 w-4 text-[var(--accent)]" />
+                ) : isPlaying ? (
                   <>
-                    <span className="flex items-end gap-0.5 h-3.5 group-hover:hidden">
-                      <span className="w-0.5 h-full bg-[var(--accent)] rounded-full eq-bar" />
-                      <span className="w-0.5 h-full bg-[var(--accent)] rounded-full eq-bar eq-bar-2" />
-                      <span className="w-0.5 h-full bg-[var(--accent)] rounded-full eq-bar eq-bar-3" />
-                    </span>
+                    {showVisualizer ? (
+                      <VoltWave active className="h-3.5 group-hover:hidden" />
+                    ) : (
+                      <Play className="h-3.5 w-3.5 text-[var(--accent)] fill-current group-hover:hidden" />
+                    )}
                     <Pause className="hidden h-4 w-4 group-hover:block" />
                   </>
                 ) : (
@@ -186,19 +215,7 @@ export function TrackList({
                     compact ? "h-9 w-9" : "h-11 w-11"
                   }`}
                 >
-                  {thumbSrc ? (
-                    <img
-                      src={thumbSrc}
-                      alt=""
-                      loading="lazy"
-                      decoding="async"
-                      className="h-full w-full object-cover"
-                    />
-                  ) : (
-                    <div className="flex h-full w-full items-center justify-center text-[var(--text-muted)]">
-                      <Music2 className="h-4 w-4" />
-                    </div>
-                  )}
+                  <TrackArtwork url={track.thumbnail_url} enabled={showThumbs} />
                 </div>
               ) : null}
 
@@ -278,53 +295,42 @@ export function TrackList({
                 </button>
 
                 {playlists.length > 0 ? (
-                  <div className="relative">
-                    <button
-                      type="button"
-                      title="Add to Playlist"
-                      onClick={() => setPlMenuTrackIdx(plMenuTrackIdx === idx ? null : idx)}
-                      className="rounded p-1.5 text-[var(--text-muted)] opacity-0 group-hover:opacity-100 hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)] cursor-pointer"
-                    >
-                      <Plus className="h-4 w-4" />
-                    </button>
-                    {plMenuTrackIdx === idx ? (
-                      <div
-                        className="absolute right-0 top-8 z-40 w-48 rounded-lg bg-[var(--bg-rail)] p-1.5 shadow-xl border border-[var(--border-subtle)]"
-                        onMouseLeave={() => setPlMenuTrackIdx(null)}
-                      >
-                        <div className="px-2 py-1 text-[10px] font-bold uppercase text-[var(--text-muted)]">
-                          Add to Playlist
-                        </div>
-                        {playlists.map((pl) => (
-                          <button
-                            key={pl.id}
-                            type="button"
-                            onClick={async () => {
-                              setPlMenuTrackIdx(null);
-                              await api.addTracksToPlaylist(pl.id, [track]);
-                              addToast(`Added to ${pl.name}`, "success");
-                            }}
-                            className="flex w-full items-center justify-between rounded px-2 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--accent)] hover:text-white cursor-pointer"
-                          >
-                            <span className="truncate">{pl.name}</span>
-                            <Check className="h-3 w-3 opacity-0 group-hover:opacity-100" />
-                          </button>
-                        ))}
-                      </div>
-                    ) : null}
-                  </div>
+                  <button
+                    type="button"
+                    title="Add to Playlist"
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const menuW = 200;
+                      const menuH = Math.min(240, playlists.length * 32 + 34);
+                      const left = Math.max(8, Math.min(rect.right - menuW, window.innerWidth - menuW - 8));
+                      const top =
+                        rect.bottom + menuH + 8 > window.innerHeight
+                          ? Math.max(8, rect.top - menuH - 4)
+                          : rect.bottom + 4;
+                      setPlMenu({ track, left, top });
+                    }}
+                    className="rounded p-1.5 text-[var(--text-muted)] opacity-0 group-hover:opacity-100 hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <Plus className="h-4 w-4" />
+                  </button>
                 ) : null}
 
                 <button
                   type="button"
                   title={isDownloaded ? "Downloaded (Offline Ready)" : "Download"}
-                  onClick={(e) => {
+                  onClick={async (e) => {
                     e.stopPropagation();
-                    api.startDownload(track).catch(() => {});
-                    addToast(
-                      isDownloaded ? `Already downloaded: ${track.title}` : `Downloading: ${track.title}`,
-                      isDownloaded ? "success" : "info"
-                    );
+                    try {
+                      await api.startDownload(track);
+                      addToast(
+                        isDownloaded ? `Already downloaded: ${track.title}` : `Queued download: ${track.title}`,
+                        isDownloaded ? "success" : "info"
+                      );
+                    } catch (err: any) {
+                      addToast(err?.message || `Download failed: ${track.title}`, "error");
+                    }
                   }}
                   className={`rounded p-1.5 cursor-pointer ${
                     isDownloaded
@@ -344,7 +350,7 @@ export function TrackList({
                     if (
                       contextMenu &&
                       contextMenu.track.id === track.id &&
-                      contextMenu.playlistIndex === (playlistId ? idx : undefined)
+                      contextMenu.playlistIndex === truePlaylistIndex
                     ) {
                       setContextMenu(null);
                       return;
@@ -354,7 +360,7 @@ export function TrackList({
                       x: rect.right,
                       y: rect.bottom + 4,
                       playlistId,
-                      playlistIndex: playlistId ? idx : undefined,
+                      playlistIndex: truePlaylistIndex,
                     });
                   }}
                   className="rounded p-1.5 text-[var(--text-muted)] opacity-60 group-hover:opacity-100 hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)] cursor-pointer"
@@ -371,6 +377,39 @@ export function TrackList({
           );
         })}
       </div>
+
+      {/* Viewport-safe fixed Add-to-Playlist Popover */}
+      {plMenu ? (
+        <div
+          style={{ left: plMenu.left, top: plMenu.top }}
+          onMouseDown={(e) => e.stopPropagation()}
+          className="fixed z-50 w-52 max-h-60 overflow-y-auto rounded-lg bg-[var(--bg-rail)] p-1.5 shadow-2xl border border-[var(--border-subtle)]"
+        >
+          <div className="px-2 py-1 text-[10px] font-bold uppercase text-[var(--text-muted)]">
+            Add to Playlist
+          </div>
+          {playlists.map((pl) => (
+            <button
+              key={pl.id}
+              type="button"
+              onClick={async () => {
+                const targetTrack = plMenu.track;
+                setPlMenu(null);
+                try {
+                  await api.addTracksToPlaylist(pl.id, [targetTrack]);
+                  addToast(`Added to ${pl.name}`, "success");
+                } catch {
+                  addToast("Could not add track to playlist", "error");
+                }
+              }}
+              className="group/item flex w-full items-center justify-between rounded px-2 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--accent)] hover:text-white cursor-pointer"
+            >
+              <span dir="auto" className="truncate">{pl.name}</span>
+              <Check className="h-3 w-3 shrink-0 opacity-0 group-hover/item:opacity-100" />
+            </button>
+          ))}
+        </div>
+      ) : null}
     </div>
   );
 }
